@@ -1,0 +1,23 @@
+namespace bloodstream
+
+test "--version prints one line and succeeds" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodstream ${bloodstream.control.VERSION}\n"
+    }
+}
+
+test "opening the studio fails loudly and points at the daemon" {
+    provide { std.sys.Stdio.Capture } {
+        assert run([]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodstream-daemon")
+    }
+}
+
+test "an unknown flag exits 2" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--nope"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--nope")
+    }
+}

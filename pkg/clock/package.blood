@@ -1,0 +1,5 @@
+/// `bloodstream.clock`: exact media timestamps, timebases and rational frame rates.
+Package {
+    name: "bloodstream.clock"
+    caps: []
+}

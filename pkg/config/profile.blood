@@ -1,0 +1,53 @@
+/// The profile a user saves and reopens, stored as JSON.
+namespace bloodstream.config
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not JSON, or not this schema. `at` is the byte offset.
+    Malformed { at: u64 }
+    InvalidCanvas { reason: bloodstream.feed.Error }
+    InvalidRate { reason: bloodstream.clock.Error }
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub name: str
+    pub canvas: bloodstream.feed.Resolution
+    pub rate: bloodstream.clock.FrameRate
+    pub priority: PriorityProfile
+}
+
+/// The JSON shape, before its numbers are validated.
+@derive(std.Json)
+priv struct Document {
+    priv name: str
+    priv width: u32
+    priv height: u32
+    priv rate_num: u32
+    priv rate_den: u32
+    priv priority: PriorityProfile
+}
+
+pub fn Profile.encode(profile: Profile) -> str {
+    std.json.encode(Document {
+        name: profile.name.clone(),
+        width: profile.canvas.width(),
+        height: profile.canvas.height(),
+        rate_num: profile.rate.num(),
+        rate_den: profile.rate.den(),
+        priority: profile.priority,
+    })
+}
+
+pub fn Profile.decode(text: str) -> Profile fails { Error } {
+    let document = std.json.decode<Document>(text) catch {
+        std.json.Bad { at, .. } => fail Error.Malformed { at }
+    }
+    let canvas = bloodstream.feed.Resolution.new(document.width, document.height) catch {
+        reason => fail Error.InvalidCanvas { reason }
+    }
+    let rate = bloodstream.clock.FrameRate.new(document.rate_num, document.rate_den) catch {
+        reason => fail Error.InvalidRate { reason }
+    }
+    Profile { name: document.name.clone(), canvas, rate, priority: document.priority }
+}

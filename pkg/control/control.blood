@@ -1,0 +1,43 @@
+/// Placeholder protocol types: where a controller connects, what it may ask and what it learns.
+namespace bloodstream.control
+
+/// The release every Bloodstream program reports.
+pub const VERSION: str = "0.1.0"
+
+/// A TCP port a controller can connect to; 0 would mean "any".
+pub type Port = u16 where self >= 1
+
+/// Always on the loopback interface, so there is no way to describe a remotely reachable one.
+@derive(Copy, Eq, Show)
+pub struct Endpoint {
+    pub port: Port
+}
+
+/// `host:port`, ready to bind or dial.
+pub fn Endpoint.address(endpoint: Endpoint) -> str { "127.0.0.1:${endpoint.port.to_u64()}" }
+
+/// Requests, spelled on the wire as `name()` and read back with `from_name`.
+@derive(Copy, Eq, Show, std.Name, std.FromName, std.Variants)
+pub enum Method {
+    @std.Name(text: "engine.version")
+    Version
+    @std.Name(text: "engine.status")
+    Status
+    @std.Name(text: "engine.shutdown")
+    Shutdown
+}
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum EngineState { Stopped, Running }
+
+/// The answer to `Method.Status`.
+@derive(Eq, Show)
+pub struct Status {
+    pub version: str
+    pub engine: EngineState
+}
+
+/// One `key: value` line per fact, for a terminal.
+pub fn Status.format(status: Status) -> str {
+    "version: ${status.version}\nengine: ${status.engine.name()}\n"
+}

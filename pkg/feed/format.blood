@@ -1,0 +1,136 @@
+/// What a feed's frames look like: pixel layout, dimensions, color and cadence.
+namespace bloodstream.feed
+
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    /// 8-bit 4:2:0, one luma plane and one interleaved chroma plane.
+    Nv12
+    /// 10-bit 4:2:0 in 16-bit samples, laid out like `Nv12`.
+    P010
+    /// 8-bit 4:2:0, three planes.
+    I420
+    /// 8-bit 4:2:2, packed `Y U Y V`.
+    Yuyv
+    /// 8-bit 4:2:2, packed `U Y V Y`.
+    Uyvy
+    Bgra8
+    Rgba8
+}
+
+/// Averaged over all planes.
+pub fn PixelFormat.bits_per_pixel(pixel: PixelFormat) -> u64 {
+    match pixel {
+        .Nv12 | .I420 => 12
+        .Yuyv | .Uyvy => 16
+        .P010 => 24
+        .Bgra8 | .Rgba8 => 32
+    }
+}
+
+pub fn PixelFormat.is_rgb(pixel: PixelFormat) -> bool { pixel is .Bgra8 | .Rgba8 }
+
+/// Luma columns and rows that share one chroma sample.
+priv fn chroma_block(pixel: PixelFormat) -> (u32, u32) {
+    match pixel {
+        .Nv12 | .P010 | .I420 => (2, 2)
+        .Yuyv | .Uyvy => (2, 1)
+        .Bgra8 | .Rgba8 => (1, 1)
+    }
+}
+
+/// Frame dimensions in pixels, each in `1..=MAX_EDGE`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Resolution {
+    priv width: u32
+    priv height: u32
+}
+
+pub const MAX_EDGE: u32 = 16_384
+
+pub fn Resolution.new(width: u32, height: u32) -> Resolution fails { Error } {
+    if width == 0 || height == 0 { fail Error.EmptyFrame }
+    if width > MAX_EDGE || height > MAX_EDGE { fail Error.EdgeTooLong }
+    Resolution { width, height }
+}
+
+pub fn Resolution.width(size: Resolution) -> u32 { size.width }
+
+pub fn Resolution.height(size: Resolution) -> u32 { size.height }
+
+@derive(Copy, Eq, Show)
+pub enum Primaries { Bt601, Bt709, DisplayP3, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub enum Transfer { Bt709, Srgb, Pq, Hlg }
+
+@derive(Copy, Eq, Show)
+pub enum Matrix {
+    /// The samples are already RGB.
+    Identity
+    Bt601
+    Bt709
+    Bt2020
+}
+
+@derive(Copy, Eq, Show)
+pub enum Range { Limited, Full }
+
+@derive(Copy, Eq, Show)
+pub struct ColorSpace {
+    pub primaries: Primaries
+    pub transfer: Transfer
+    pub matrix: Matrix
+    pub range: Range
+}
+
+pub const ColorSpace.SRGB: ColorSpace = ColorSpace {
+    primaries: Primaries.Bt709, transfer: Transfer.Srgb, matrix: Matrix.Identity, range: Range.Full,
+}
+
+pub const ColorSpace.BT709: ColorSpace = ColorSpace {
+    primaries: Primaries.Bt709, transfer: Transfer.Bt709, matrix: Matrix.Bt709, range: Range.Limited,
+}
+
+pub const ColorSpace.BT2100_PQ: ColorSpace = ColorSpace {
+    primaries: Primaries.Bt2020, transfer: Transfer.Pq, matrix: Matrix.Bt2020, range: Range.Limited,
+}
+
+pub const ColorSpace.BT2100_HLG: ColorSpace = ColorSpace {
+    primaries: Primaries.Bt2020, transfer: Transfer.Hlg, matrix: Matrix.Bt2020, range: Range.Limited,
+}
+
+/// A frame layout whose parts agree: whole chroma blocks, and an identity matrix exactly when the
+/// pixels are RGB.
+@derive(Copy, Eq, Show)
+pub struct Format {
+    priv pixel: PixelFormat
+    priv resolution: Resolution
+    priv color: ColorSpace
+    priv rate: bloodstream.clock.FrameRate
+}
+
+pub fn Format.new(
+    pixel: PixelFormat,
+    resolution: Resolution,
+    color: ColorSpace,
+    rate: bloodstream.clock.FrameRate,
+) -> Format fails { Error } {
+    let (columns, rows) = chroma_block(pixel)
+    if resolution.width % columns != 0 || resolution.height % rows != 0 { fail Error.SplitChroma }
+    if pixel.is_rgb() != (color.matrix is .Identity) { fail Error.MatrixMismatch }
+    Format { pixel, resolution, color, rate }
+}
+
+pub fn Format.pixel(format: Format) -> PixelFormat { format.pixel }
+
+pub fn Format.resolution(format: Format) -> Resolution { format.resolution }
+
+pub fn Format.color(format: Format) -> ColorSpace { format.color }
+
+pub fn Format.rate(format: Format) -> bloodstream.clock.FrameRate { format.rate }
+
+/// Bytes in one frame with no row padding.
+pub fn Format.frame_bytes(format: Format) -> u64 {
+    let pixels = format.resolution.width.to_u64() * format.resolution.height.to_u64()
+    pixels * format.pixel.bits_per_pixel() / 8
+}

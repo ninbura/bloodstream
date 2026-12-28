@@ -1,0 +1,6 @@
+/// `bloodstream.feed`: feed identity, frame formats and the contract between a feed and its consumers.
+Package {
+    name: "bloodstream.feed"
+    caps: []
+    deps: [Dep { name: "bloodstream.clock" }]
+}

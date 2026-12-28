@@ -1,0 +1,6 @@
+/// `bloodstream.replay`: replay ring limits and which stored segments a saved clip needs.
+Package {
+    name: "bloodstream.replay"
+    caps: []
+    deps: [Dep { name: "bloodstream.clock" }]
+}

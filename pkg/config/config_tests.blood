@@ -1,0 +1,74 @@
+namespace bloodstream.config
+
+priv fn draw_urgency(mut t: std.Tape) -> Urgency {
+    match t.pick(3) {
+        0 => .Normal
+        1 => .Elevated
+        _ => .RealTime
+    }
+}
+
+priv fn draw_priority(mut t: std.Tape) -> PriorityProfile {
+    match t.pick(3) {
+        0 => .Balanced
+        1 => .DedicatedRig
+        _ => .Custom(Priorities {
+            compositor: draw_urgency(mut t),
+            encoder: draw_urgency(mut t),
+            audio: draw_urgency(mut t),
+            power_saving: if t.bool() { .Allowed } else { .Prevented },
+        })
+    }
+}
+
+test "the balanced profile leaves the compositor and power saving alone" {
+    let balanced = PriorityProfile.Balanced.priorities()
+    assert balanced.compositor is .Normal
+    assert balanced.power_saving is .Allowed
+    assert balanced.audio is .RealTime
+}
+
+test "a dedicated rig raises the compositor and stays awake" {
+    let rig = PriorityProfile.DedicatedRig.priorities()
+    assert rig.compositor is .Elevated
+    assert rig.power_saving is .Prevented
+    assert rig.encoder is .RealTime
+}
+
+test "a custom profile is used exactly as written" {
+    let mine = Priorities { compositor: .RealTime, encoder: .Normal, audio: .Elevated, power_saving: .Prevented }
+    assert PriorityProfile.Custom(mine).priorities() == mine
+}
+
+test "a stored profile keeps its documented JSON shape" {
+    let profile = Profile {
+        name: "main",
+        canvas: bloodstream.feed.Resolution.new(1_920, 1_080)?,
+        rate: bloodstream.clock.FrameRate.NTSC_59_94,
+        priority: .Balanced,
+    }
+    assert profile.encode() == r#"{"name":"main","width":1920,"height":1080,"rate_num":60000,"rate_den":1001,"priority":"Balanced"}"#
+}
+
+test "text that is not a profile is malformed" {
+    assert (try Profile.decode("")) is .Err(.Malformed)
+    assert (try Profile.decode("{}")) is .Err(.Malformed)
+    assert (try Profile.decode(r#"{"name":"main","width":1920,"height":1080,"rate_num":60,"rate_den":1,"priority":"Turbo"}"#)) is .Err(.Malformed)
+}
+
+test "decoding validates the numbers, not just the shape" {
+    let flat = try Profile.decode(r#"{"name":"main","width":1920,"height":0,"rate_num":60,"rate_den":1,"priority":"Balanced"}"#)
+    assert flat == .Err(.InvalidCanvas(.EmptyFrame))
+    let still = try Profile.decode(r#"{"name":"main","width":1920,"height":1080,"rate_num":60,"rate_den":0,"priority":"Balanced"}"#)
+    assert still == .Err(.InvalidRate(.ZeroTerm))
+}
+
+test "every profile survives a save and reopen" (seed: u64, mut t: std.Tape) {
+    let profile = Profile {
+        name: t.utf8(24),
+        canvas: bloodstream.feed.Resolution.new(t.uint_span(1, 16_384).to_u32(), t.uint_span(1, 16_384).to_u32())?,
+        rate: bloodstream.clock.FrameRate.new(t.uint_span(1, 240_000).to_u32(), t.uint_span(1, 1_001).to_u32())?,
+        priority: draw_priority(mut t),
+    }
+    assert Profile.decode(profile.encode())? == profile
+}

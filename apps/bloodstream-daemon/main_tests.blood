@@ -1,0 +1,56 @@
+namespace bloodstream_daemon
+
+/// Exit status, standard output and standard error of one command line.
+priv fn outcome(args: Vec<str>) -> (u8, str, str) fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = run(args)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "--version and -V print one line and succeed" {
+    for flag in ["--version", "-V"] {
+        let (code, out, err) = outcome([flag.clone()])?
+        assert code == 0
+        assert out == "bloodstream-daemon ${bloodstream.control.VERSION}\n"
+        assert err == ""
+    }
+}
+
+test "status reports the version and a stopped engine" {
+    let (code, out, err) = outcome(["status"])?
+    assert code == 0
+    assert out == "version: ${bloodstream.control.VERSION}\nengine: stopped\n"
+    assert err == ""
+}
+
+test "--help documents the status command on standard output" {
+    let (code, out, err) = outcome(["--help"])?
+    assert code == 0
+    assert out.contains("Usage: bloodstream-daemon")
+    assert out.contains("Print the version and engine state")
+    assert err == ""
+}
+
+test "a command line it cannot understand exits 2 and leaves standard output clean" {
+    let refused: Vec<Vec<str>> = [["launch"], ["--nope"], ["status", "extra"], ["status", "--nope"]]
+    for args in refused {
+        let (code, out, err) = outcome(args)?
+        assert code == 2
+        assert out == ""
+        assert err.contains(args[args.len() - 1])
+    }
+}
+
+test "no command at all is a usage error" {
+    let (code, out, _) = outcome([])?
+    assert code == 2
+    assert out == ""
+}
+
+test "a reader that hung up is not a failure, but a full disk is" {
+    let hung_up = provide { std.sys.Stdio.BrokenPipe } { run(["status"]) }
+    let full = provide { std.sys.Stdio.Full } { run(["status"]) }
+    assert hung_up == 0
+    assert full == 1
+}

@@ -1,0 +1,7 @@
+/// `bloodstream`: the desktop studio. For now it only reports its version.
+Package {
+    name: "bloodstream"
+    entry: "bloodstream.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "bloodstream.control", caps: [] }]
+}

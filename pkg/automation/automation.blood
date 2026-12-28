@@ -1,0 +1,77 @@
+/// Rules only decide: matching an event yields actions, and the engine carries them out.
+namespace bloodstream.automation
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The id was not issued by this rule book.
+    UnknownRule
+}
+
+/// Something that just happened in the studio.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    SceneEntered { scene: bloodstream.scene.SceneId }
+    FeedLost { feed: bloodstream.feed.FeedId }
+    FeedRestored { feed: bloodstream.feed.FeedId }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trigger {
+    /// Fires on exactly this event.
+    On { event: Event }
+    AnyFeedLost
+}
+
+pub fn Trigger.matches(trigger: Trigger, event: Event) -> bool {
+    match trigger {
+        .On(expected) => expected == event
+        .AnyFeedLost => event is .FeedLost
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    SwitchScene { scene: bloodstream.scene.SceneId }
+    SetVisibility { item: bloodstream.scene.ItemId, visibility: bloodstream.scene.Visibility }
+    /// Saves the last `length` of every replay buffer.
+    SaveReplay { length: std.time.Duration }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arming { Armed, Disarmed }
+
+pub struct Rule {
+    pub name: str
+    pub trigger: Trigger
+    /// Carried out in order.
+    pub actions: Vec<Action>
+    pub arming: Arming
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct RuleId {
+    priv raw: std.NonMaxU32
+}
+
+pub struct RuleBook {
+    priv rules: std.arena.Arena<RuleId, Rule>
+}
+
+pub fn RuleBook.new() -> RuleBook { RuleBook { rules: std.arena.Arena.new() } }
+
+pub fn RuleBook.push_rule(mut book: RuleBook, move rule: Rule) -> RuleId { book.rules.alloc(move rule) }
+
+pub fn RuleBook.rule(book: RuleBook, rule: RuleId) -> Option<view Rule> { book.rules.get_view(rule) }
+
+pub fn RuleBook.set_arming(mut book: RuleBook, rule: RuleId, arming: Arming) fails { Error } {
+    book.rules.update(rule) { mut r => r.arming = arming } catch { NotFound => fail Error.UnknownRule }
+}
+
+/// What armed rules ask for in answer to `event`, oldest rule first.
+pub fn RuleBook.actions_for(book: RuleBook, event: Event) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    for rule in book.rules.values_view() {
+        if rule.arming is .Armed && rule.trigger.matches(event) { actions.append_copy(rule.actions) }
+    }
+    actions
+}

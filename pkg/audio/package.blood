@@ -1,0 +1,5 @@
+/// `bloodstream.audio`: mix tracks and channel layouts, with no fixed limit on either.
+Package {
+    name: "bloodstream.audio"
+    caps: []
+}

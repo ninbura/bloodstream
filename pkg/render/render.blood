@@ -1,0 +1,101 @@
+/// What the compositor draws for one program frame. The plan names scenes and items only; a GPU
+/// host resolves them to textures.
+namespace bloodstream.render
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The program scene is not in the graph.
+    UnknownScene
+    /// A plan with no target would draw frames nobody receives.
+    NoTargets
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scaler { Nearest, Bilinear, Area, Lanczos3 }
+
+/// One output surface, converted from the canvas to `format`.
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub format: bloodstream.feed.Format
+    pub scaler: Scaler
+}
+
+/// The filter this target needs, or `.None` when it takes the canvas pixel for pixel.
+pub fn Target.scaler_from(target: Target, canvas: bloodstream.feed.Resolution) -> Option<Scaler> {
+    if target.format.resolution() == canvas { .None } else { .Some(target.scaler) }
+}
+
+/// Draws one scene into its own canvas-sized surface.
+@derive(Eq, Show)
+pub struct Pass {
+    pub scene: bloodstream.scene.SceneId
+    /// The scene's shown items, bottom to top.
+    pub draws: Vec<bloodstream.scene.ItemId>
+}
+
+pub struct Plan {
+    priv canvas: bloodstream.feed.Resolution
+    priv passes: Vec<Pass>
+    priv targets: Vec<Target>
+}
+
+/// Plans `program` and every scene visibly nested in it. A scene shown in several places is drawn
+/// once.
+pub fn Plan.new(
+    graph: bloodstream.scene.Graph,
+    program: bloodstream.scene.SceneId,
+    canvas: bloodstream.feed.Resolution,
+    move targets: Vec<Target>,
+) -> Plan fails { Error } {
+    if targets.is_empty() { fail Error.NoTargets }
+    Plan { canvas, passes: order_passes(graph, program)?, targets }
+}
+
+pub fn Plan.canvas(plan: Plan) -> bloodstream.feed.Resolution { plan.canvas }
+
+/// Each scene comes after every scene it nests, so the program is last.
+pub fn Plan.passes(plan: Plan) -> [Pass] { plan.passes.view_of() }
+
+pub fn Plan.targets(plan: Plan) -> [Target] { plan.targets.view_of() }
+
+/// A scene whose nested scenes are still being planned.
+priv struct Open {
+    priv pass: Pass
+    /// Index into `pass.draws` of the next item to follow.
+    priv next: u64
+}
+
+priv fn order_passes(
+    graph: bloodstream.scene.Graph,
+    program: bloodstream.scene.SceneId,
+) -> Vec<Pass> fails { Error } {
+    let done: Vec<Pass> = []
+    let seen: Set<bloodstream.scene.SceneId> = Set.new()
+    seen.insert(program)
+    let open: Vec<Open> = [Open { pass: shown_items(graph, program)?, next: 0 }]
+    while (try open.pop()).ok() is .Some(top) {
+        if top.next == top.pass.draws.len() {
+            done.push(move top.pass)
+            continue
+        }
+        let item = top.pass.draws[top.next]
+        top.next += 1
+        open.push(move top)
+        if graph.nested_scene(item) is .Some(inner) && seen.insert(inner) {
+            open.push(Open { pass: shown_items(graph, inner)?, next: 0 })
+        }
+    }
+    done
+}
+
+priv fn shown_items(graph: bloodstream.scene.Graph, scene: bloodstream.scene.SceneId) -> Pass fails { Error } {
+    let items = graph.items(scene) catch {
+        bloodstream.scene.Error.UnknownScene
+        | bloodstream.scene.Error.UnknownSource
+        | bloodstream.scene.Error.UnknownItem
+        | bloodstream.scene.Error.Cycle
+        | bloodstream.scene.Error.OutOfRange => fail Error.UnknownScene
+    }
+    let draws = [id for id in items if graph.item(id) is .Some(item) && item.visibility is .Shown]
+    Pass { scene, draws }
+}

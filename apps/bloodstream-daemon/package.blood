@@ -1,0 +1,7 @@
+/// `bloodstream-daemon`: the headless engine and its command line. It never links a windowing library.
+Package {
+    name: "bloodstream-daemon"
+    entry: "bloodstream_daemon.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "bloodstream.control", caps: [] }]
+}

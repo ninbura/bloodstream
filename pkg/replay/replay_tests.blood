@@ -1,0 +1,127 @@
+namespace bloodstream.replay
+
+priv fn seconds(n: i64) -> bloodstream.clock.Pts {
+    bloodstream.clock.Pts.new(n * 90_000, bloodstream.clock.Timebase.MPEG)
+}
+
+priv fn window(start: i64, end: i64) -> Window fails { Error } { Window.new(seconds(start), seconds(end))? }
+
+/// `count` back-to-back segments of `length` seconds, each `bytes` big, starting at zero.
+priv fn run_of(count: u64, length: i64, bytes: u64) -> Vec<Segment> fails { Error } {
+    let run: Vec<Segment> = []
+    for i in 0..count {
+        let start = i.to_i64() * length
+        run.push(Segment { window: window(start, start + length)?, bytes })
+    }
+    run
+}
+
+test "a config refuses limits that could never hold a segment" {
+    let two = std.time.seconds(2)
+    assert (try Config.new(.Ram, std.time.seconds(0), two, 1)) is .Err(.EmptySegment)
+    assert (try Config.new(.Ram, std.time.seconds(-2), two, 1)) is .Err(.EmptySegment)
+    assert (try Config.new(.Ram, two, std.time.seconds(1), 1)) is .Err(.RetentionTooShort)
+    assert (try Config.new(.Disk, two, two, 0)) is .Err(.NoSpace)
+    let config = Config.new(.Disk, two, std.time.seconds(60), 1_000)?
+    assert config.storage() is .Disk
+    assert config.segment() == two
+    assert config.retention() == std.time.seconds(60)
+    assert config.max_bytes() == 1_000
+}
+
+test "a window must run forward" {
+    assert (try window(5, 5)) is .Err(.EmptyWindow)
+    assert (try window(5, 4)) is .Err(.EmptyWindow)
+    assert window(4, 5)?.duration()? == std.time.seconds(1)
+}
+
+test "saving the last seconds counts back from the end" {
+    let last = Window.ending_at(seconds(100), std.time.seconds(30))?
+    assert last.start() == seconds(70)
+    assert last.end() == seconds(100)
+    let empty: Option<Window> = try Window.ending_at(seconds(100), std.time.seconds(0))
+    assert empty is .None
+}
+
+test "a clip takes only the segments it touches" {
+    let run = run_of(5, 2, 10)?
+    assert window(3, 5)?.covering(run) == run.view_of()[1..3]
+    assert window(2, 4)?.covering(run) == run.view_of()[1..2]
+    assert window(-9, 99)?.covering(run) == run.view_of()
+}
+
+test "a clip that is no longer buffered selects nothing" {
+    let run = run_of(3, 2, 10)?
+    assert window(6, 8)?.covering(run).len() == 0
+    assert window(-4, 0)?.covering(run).len() == 0
+    assert window(0, 1)?.covering([]).len() == 0
+}
+
+test "expiry keeps the full retention even when it ends mid-segment" {
+    let config = Config.new(.Ram, std.time.seconds(2), std.time.seconds(5), 1_000)?
+    // Ten seconds buffered: the last three segments cover six, the last two only four.
+    assert config.expired(run_of(5, 2, 10)?)? == 2
+    assert config.expired(run_of(2, 2, 10)?)? == 0
+    assert config.expired([])? == 0
+}
+
+test "the byte budget wins over retention but never drops the newest segment" {
+    let config = Config.new(.Disk, std.time.seconds(2), std.time.seconds(60), 25)?
+    assert config.expired(run_of(5, 2, 10)?)? == 3
+    assert config.expired(run_of(3, 2, 100)?)? == 2
+    assert config.expired(run_of(1, 2, 100)?)? == 0
+}
+
+test "expiry stays exact even when old segments exceed u64 bytes combined" {
+    let config = Config.new(.Disk, std.time.seconds(2), std.time.seconds(60), 50)?
+    let over = [
+        Segment { window: window(0, 2)?, bytes: std.u64.MAX },
+        Segment { window: window(2, 4)?, bytes: 100 },
+        Segment { window: window(4, 6)?, bytes: 100 },
+    ]
+    assert config.expired(over)? == 2
+    let fits = [
+        Segment { window: window(0, 2)?, bytes: std.u64.MAX },
+        Segment { window: window(2, 4)?, bytes: 10 },
+        Segment { window: window(4, 6)?, bytes: 10 },
+    ]
+    assert config.expired(fits)? == 1
+}
+
+test "covering agrees with testing every segment for overlap" (seed: u64, mut t: std.Tape) {
+    let run: Vec<Segment> = []
+    let at = t.int_span(-20, 20)
+    for _ in 0..t.uint_span(0, 12) {
+        // Gaps model dropped segments.
+        at += t.int_span(0, 2)
+        let end = at + t.int_span(1, 4)
+        run.push(Segment { window: window(at, end)?, bytes: 1 })
+        at = end
+    }
+    let start = t.int_span(-25, 60)
+    let wanted = window(start, start + t.int_span(1, 30))?
+    let touching = [s for s in run if s.window.start() < wanted.end() && wanted.start() < s.window.end()]
+    assert wanted.covering(run) == touching.view_of()
+}
+
+test "expiry drops the fewest segments that satisfy both limits" (seed: u64, mut t: std.Tape) {
+    let length = t.int_span(1, 4)
+    let run = run_of(t.uint_span(1, 20), length, 0)?
+    for i in 0..run.len() { run[i] = Segment { bytes: t.uint_span(1, 50), ..run[i] } }
+    let retention = t.int_span(length, 60)
+    let max_bytes = t.uint_span(1, 600)
+    let config = Config.new(.Ram, std.time.seconds(length), std.time.seconds(retention), max_bytes)?
+    let drop = config.expired(run)?
+    assert drop < run.len()
+    let kept: u64 = 0
+    for segment in run.view_of()[drop..] { kept += segment.bytes }
+    assert kept <= max_bytes || drop == run.len() - 1
+    if drop > 0 {
+        let over_budget = kept + run[drop - 1].bytes > max_bytes
+        let still_covered = (run.len() - drop).to_i64() * length >= retention
+        assert over_budget || still_covered
+    }
+    if drop + 1 < run.len() {
+        assert (run.len() - drop - 1).to_i64() * length < retention
+    }
+}

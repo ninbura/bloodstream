@@ -1,0 +1,5 @@
+/// `bloodstream.control`: the vocabulary of the loopback control protocol. It opens no socket.
+Package {
+    name: "bloodstream.control"
+    caps: []
+}

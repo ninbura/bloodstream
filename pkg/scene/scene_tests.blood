@@ -1,0 +1,153 @@
+namespace bloodstream.scene
+
+priv fn push_color(mut graph: Graph, move name: str) -> SourceId fails { Error } {
+    graph.push_source(Source { name, kind: .Color { red: 0, green: 0, blue: 0, alpha: 255 } })?
+}
+
+priv fn push_nested(mut graph: Graph, scene: SceneId) -> SourceId fails { Error } {
+    graph.push_source(Source { name: "nested", kind: .Nested(scene) })?
+}
+
+test "items stack bottom to top and start shown" {
+    let graph = Graph.new()
+    let scene = graph.push_scene("desk")
+    let source = push_color(mut graph, "backdrop")?
+    let bottom = graph.push_item(scene, source)?
+    let top = graph.push_item(scene, source)?
+    assert bottom != top
+    assert graph.items(scene)? == [bottom, top]
+    assert graph.item(top) == .Some(Item { scene, source, visibility: .Shown })
+    assert graph.scene_name(scene) is .Some(name) && name == "desk"
+    assert graph.source(source) is .Some(s) && s.name == "backdrop"
+}
+
+test "hiding an item leaves its place in the stack" {
+    let graph = Graph.new()
+    let scene = graph.push_scene("desk")
+    let source = push_color(mut graph, "backdrop")?
+    let first = graph.push_item(scene, source)?
+    let second = graph.push_item(scene, source)?
+    graph.set_visibility(first, .Hidden)?
+    assert graph.item(first) is .Some(item) && item.visibility is .Hidden
+    assert graph.item(second) is .Some(item) && item.visibility is .Shown
+    assert graph.items(scene)? == [first, second]
+}
+
+test "moving an item shifts the ones it passes" {
+    let graph = Graph.new()
+    let scene = graph.push_scene("desk")
+    let source = push_color(mut graph, "backdrop")?
+    let a = graph.push_item(scene, source)?
+    let b = graph.push_item(scene, source)?
+    let c = graph.push_item(scene, source)?
+    graph.move_item(a, 2)?
+    assert graph.items(scene)? == [b, c, a]
+    graph.move_item(c, 0)?
+    assert graph.items(scene)? == [c, b, a]
+    assert (try graph.move_item(a, 3)) is .Err(.OutOfRange)
+    assert graph.items(scene)? == [c, b, a]
+}
+
+test "a removed item's id stays dead after new items arrive" {
+    let graph = Graph.new()
+    let scene = graph.push_scene("desk")
+    let source = push_color(mut graph, "backdrop")?
+    let old = graph.push_item(scene, source)?
+    assert graph.remove_item(old)?.source == source
+    let new = graph.push_item(scene, source)?
+    assert new != old
+    assert graph.item(old) is .None
+    assert (try graph.set_visibility(old, .Hidden)) is .Err(.UnknownItem)
+    assert (try graph.move_item(old, 0)) is .Err(.UnknownItem)
+    assert (try graph.remove_item(old)) is .Err(.UnknownItem)
+    assert graph.items(scene)? == [new]
+}
+
+test "ids from another graph are refused" {
+    let large = Graph.new()
+    let _ = large.push_scene("one")
+    let far_scene = large.push_scene("two")
+    let far_source = push_color(mut large, "fill")?
+    let graph = Graph.new()
+    let scene = graph.push_scene("only")
+    assert (try graph.items(far_scene)) is .Err(.UnknownScene)
+    assert (try graph.push_item(scene, far_source)) is .Err(.UnknownSource)
+    assert (try push_nested(mut graph, far_scene)) is .Err(.UnknownScene)
+}
+
+test "a scene cannot contain itself, directly or through others" {
+    let graph = Graph.new()
+    let a = graph.push_scene("a")
+    let b = graph.push_scene("b")
+    let c = graph.push_scene("c")
+    let show_a = push_nested(mut graph, a)?
+    let show_b = push_nested(mut graph, b)?
+    let show_c = push_nested(mut graph, c)?
+    assert (try graph.push_item(a, show_a)) is .Err(.Cycle)
+    graph.push_item(a, show_b)?
+    let link = graph.push_item(b, show_c)?
+    assert (try graph.push_item(c, show_a)) is .Err(.Cycle)
+    assert graph.items(c)?.len() == 0
+    graph.remove_item(link)?
+    let closed = graph.push_item(c, show_a)?
+    assert graph.nested_scene(closed) == .Some(a)
+}
+
+test "one scene may be nested twice without being a cycle" {
+    let graph = Graph.new()
+    let outer = graph.push_scene("outer")
+    let inner = graph.push_scene("inner")
+    let show = push_nested(mut graph, inner)?
+    graph.push_item(outer, show)?
+    graph.push_item(outer, show)?
+    assert graph.items(outer)?.len() == 2
+}
+
+test "random edits keep every stack consistent and the nesting acyclic" (seed: u64, mut t: std.Tape) {
+    let graph = Graph.new()
+    let scenes: Vec<SceneId> = []
+    let sources: Vec<SourceId> = [push_color(mut graph, "fill")?]
+    for i in 0..5 {
+        let scene = graph.push_scene("scene $i")
+        scenes.push(scene)
+        sources.push(push_nested(mut graph, scene)?)
+    }
+    let live: Vec<ItemId> = []
+    for _ in 0..t.uint_span(1, 60) {
+        if t.pick(3) != 0 || live.is_empty() {
+            let scene = scenes[t.pick(scenes.len())]
+            let source = sources[t.pick(sources.len())]
+            if (try graph.push_item(scene, source)) is .Ok(item) { live.push(item) }
+        } else if t.bool() {
+            let item = live.swap_remove(t.pick(live.len()))?
+            graph.remove_item(item)?
+        } else {
+            let item = live[t.pick(live.len())]
+            let .Some(found) = graph.item(item) else { fail Error.UnknownItem }
+            let to = t.pick(graph.items(found.scene)?.len())
+            graph.move_item(item, to)?
+            assert graph.items(found.scene)?[to] == item
+        }
+    }
+    let stacked: u64 = 0
+    for scene in scenes {
+        for item in graph.items(scene)? {
+            assert graph.item(item) is .Some(found) && found.scene == scene
+            assert live.contains(item)
+            stacked += 1
+            if graph.nested_scene(item) is .Some(inner) { assert !reaches_within(graph, inner, scene, scenes.len()) }
+        }
+    }
+    assert stacked == live.len()
+}
+
+/// Bounded depth-first oracle, independent of the graph's own cycle check.
+priv fn reaches_within(graph: Graph, from: SceneId, target: SceneId, steps: u64) -> bool {
+    if from == target { return true }
+    if steps == 0 { return false }
+    let items = graph.items(from) ?? []
+    for item in items {
+        if graph.nested_scene(item) is .Some(inner) && reaches_within(graph, inner, target, steps - 1) { return true }
+    }
+    false
+}

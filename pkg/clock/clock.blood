@@ -1,0 +1,185 @@
+/// Exact media time. Every conversion runs through 128-bit integer math, so a timestamp never
+/// drifts however long a session runs.
+namespace bloodstream.clock
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A ratio was given a zero numerator or denominator.
+    ZeroTerm
+    /// The exact result does not fit the tick type.
+    Overflow
+}
+
+/// Which neighbouring tick an inexact conversion lands on.
+@derive(Copy, Eq, Show)
+pub enum Rounding {
+    /// Toward negative infinity.
+    Down
+    /// Toward positive infinity.
+    Up
+    /// To the closest tick, ties away from zero.
+    Nearest
+}
+
+/// Length of one tick, `num / den` seconds, always in lowest terms.
+@derive(Copy, Eq, Hash, Show)
+pub struct Timebase {
+    priv num: u32
+    priv den: u32
+}
+
+/// One nanosecond per tick, the unit of the host's monotonic clock.
+pub const Timebase.NANOS: Timebase = Timebase { num: 1, den: 1_000_000_000 }
+
+/// 90 kHz, the MPEG presentation clock.
+pub const Timebase.MPEG: Timebase = Timebase { num: 1, den: 90_000 }
+
+pub fn Timebase.new(num: u32, den: u32) -> Timebase fails { Error } {
+    let (reduced_num, reduced_den) = lowest_terms(num, den)?
+    Timebase { num: reduced_num, den: reduced_den }
+}
+
+pub fn Timebase.num(base: Timebase) -> u32 { base.num }
+
+pub fn Timebase.den(base: Timebase) -> u32 { base.den }
+
+/// Frames per second, `num / den`, always in lowest terms.
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameRate {
+    priv num: u32
+    priv den: u32
+}
+
+pub const FrameRate.NTSC_23_976: FrameRate = FrameRate { num: 24_000, den: 1_001 }
+pub const FrameRate.NTSC_29_97: FrameRate = FrameRate { num: 30_000, den: 1_001 }
+pub const FrameRate.NTSC_59_94: FrameRate = FrameRate { num: 60_000, den: 1_001 }
+
+pub fn FrameRate.new(num: u32, den: u32) -> FrameRate fails { Error } {
+    let (reduced_num, reduced_den) = lowest_terms(num, den)?
+    FrameRate { num: reduced_num, den: reduced_den }
+}
+
+pub fn FrameRate.num(rate: FrameRate) -> u32 { rate.num }
+
+pub fn FrameRate.den(rate: FrameRate) -> u32 { rate.den }
+
+/// The timebase whose tick is exactly one frame.
+pub fn FrameRate.timebase(rate: FrameRate) -> Timebase {
+    Timebase { num: rate.den, den: rate.num }
+}
+
+/// First tick of `base` at or after the exact start of `frame`; frame 0 starts at tick 0.
+pub fn FrameRate.frame_start(rate: FrameRate, frame: i64, base: Timebase) -> Pts fails { Error } {
+    Pts.new(frame, rate.timebase()).rescale(base, .Up)?
+}
+
+/// The frame on screen at `at`. Inverts `frame_start` whenever a tick of the timebase is no longer
+/// than a frame.
+pub fn FrameRate.frame_at(rate: FrameRate, at: Pts) -> i64 fails { Error } {
+    at.rescale(rate.timebase(), .Down)?.ticks
+}
+
+/// Orders by speed: `NTSC_29_97` is less than 30 fps.
+impl Ord for FrameRate {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        (a.num.to_u64() * b.den.to_u64()).cmp(b.num.to_u64() * a.den.to_u64())
+    }
+
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// A presentation timestamp that carries its own timebase. Equality and order compare the instant,
+/// so `1 s` in nanoseconds equals `1 s` in 90 kHz ticks.
+@derive(Copy, Show)
+pub struct Pts {
+    priv ticks: i64
+    priv base: Timebase
+}
+
+pub fn Pts.new(ticks: i64, base: Timebase) -> Pts { Pts { ticks, base } }
+
+/// Reads a monotonic host clock sample as nanosecond ticks.
+pub fn Pts.from_instant(at: std.time.Instant) -> Pts fails { Error } {
+    Pts { ticks: signed(at.ns, .Positive)?, base: Timebase.NANOS }
+}
+
+pub fn Pts.ticks(at: Pts) -> i64 { at.ticks }
+
+pub fn Pts.timebase(at: Pts) -> Timebase { at.base }
+
+/// Moves `at` by `ticks` of its own timebase.
+pub fn Pts.add(at: Pts, ticks: i64) -> Pts fails { Error } {
+    let moved = at.ticks.checked_add(ticks) catch { std.Overflow => fail Error.Overflow }
+    Pts { ticks: moved, ..at }
+}
+
+pub fn Pts.rescale(at: Pts, base: Timebase, rounding: Rounding) -> Pts fails { Error } {
+    if at.base == base { return at }
+    let scale = at.base.num.to_u64() * base.den.to_u64()
+    let divisor = at.base.den.to_u64() * base.num.to_u64()
+    let sign: Sign = if at.ticks < 0 { .Negative } else { .Positive }
+    let (whole, rest) = std.u64.div_rem_wide(at.ticks.unsigned_abs().mul_wide(scale), divisor) catch {
+        std.Overflow | std.DivByZero => fail Error.Overflow
+    }
+    let away_from_zero = rest != 0 && match rounding {
+        .Down => sign is .Negative
+        .Up => sign is .Positive
+        .Nearest => rest >= divisor - rest
+    }
+    let magnitude = if away_from_zero {
+        whole.checked_add(1) catch { std.Overflow => fail Error.Overflow }
+    } else {
+        whole
+    }
+    Pts { ticks: signed(magnitude, sign)?, base }
+}
+
+/// `later - earlier`, with each end first rounded to the nearest nanosecond.
+pub fn Pts.since(later: Pts, earlier: Pts) -> std.time.Duration fails { Error } {
+    let to = later.rescale(Timebase.NANOS, .Nearest)?
+    let from = earlier.rescale(Timebase.NANOS, .Nearest)?
+    let ns = to.ticks.checked_sub(from.ticks) catch { std.Overflow => fail Error.Overflow }
+    std.time.Duration { ns }
+}
+
+impl Eq for Pts {
+    fn eq(a: Self, b: Self) -> bool { a.cmp(b) == Ordering.Equal }
+}
+
+impl Ord for Pts {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.base == b.base { return a.ticks.cmp(b.ticks) }
+        if (a.ticks < 0) != (b.ticks < 0) { return a.ticks.cmp(b.ticks) }
+        let a_size = a.ticks.unsigned_abs().mul_wide(a.base.num.to_u64() * b.base.den.to_u64())
+        let b_size = b.ticks.unsigned_abs().mul_wide(b.base.num.to_u64() * a.base.den.to_u64())
+        let (small, large) = if a.ticks < 0 { (b_size, a_size) } else { (a_size, b_size) }
+        if small.hi == large.hi { small.lo.cmp(large.lo) } else { small.hi.cmp(large.hi) }
+    }
+
+    fn unordered(_v: Self) -> bool { false }
+}
+
+@derive(Copy)
+priv enum Sign { Positive, Negative }
+
+priv fn signed(magnitude: u64, sign: Sign) -> i64 fails { Error } {
+    let limit = std.i64.MAX.to_u64()
+    match sign {
+        .Positive if magnitude <= limit => magnitude.to_i64()
+        .Negative if magnitude <= limit => -magnitude.to_i64()
+        .Negative if magnitude == limit + 1 => std.i64.MIN
+        .Positive | .Negative => fail Error.Overflow
+    }
+}
+
+priv fn lowest_terms(num: u32, den: u32) -> (u32, u32) fails { Error } {
+    if num == 0 || den == 0 { fail Error.ZeroTerm }
+    let divisor = num
+    let rest = den
+    while rest != 0 {
+        let next = divisor % rest
+        divisor = rest
+        rest = next
+    }
+    (num / divisor, den / divisor)
+}

@@ -1,0 +1,151 @@
+/// Scenes stack items, each item shows a source, and a source may itself be a scene. The graph
+/// refuses any edit that would make a scene contain itself.
+namespace bloodstream.scene
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnknownScene
+    UnknownSource
+    /// The id was never issued, or its item was removed.
+    UnknownItem
+    /// The item would make a scene contain itself.
+    Cycle
+    /// The stacking position is past the top of the scene.
+    OutOfRange
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct SceneId {
+    priv raw: std.NonMaxU32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct SourceId {
+    priv raw: std.NonMaxU32
+}
+
+/// Never reissued, so a stale id fails instead of naming a newer item.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct ItemId {
+    priv raw: std.NonMaxU32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source.Kind {
+    Feed { feed: bloodstream.feed.FeedId }
+    Nested { scene: SceneId }
+    /// A solid fill, 8 bits per channel, straight alpha.
+    Color { red: u8, green: u8, blue: u8, alpha: u8 }
+}
+
+pub struct Source {
+    pub name: str
+    pub kind: Source.Kind
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visibility { Shown, Hidden }
+
+/// One placement of a source in a scene. The same source may appear in many items.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub scene: SceneId
+    pub source: SourceId
+    pub visibility: Visibility
+}
+
+priv struct Scene {
+    priv name: str
+    /// Bottom to top.
+    priv items: Vec<ItemId>
+}
+
+pub struct Graph {
+    priv scenes: std.arena.Arena<SceneId, Scene>
+    priv sources: std.arena.Arena<SourceId, Source>
+    /// `.None` marks a removed item.
+    priv items: std.arena.Arena<ItemId, Option<Item>>
+}
+
+pub fn Graph.new() -> Graph {
+    Graph { scenes: std.arena.Arena.new(), sources: std.arena.Arena.new(), items: std.arena.Arena.new() }
+}
+
+pub fn Graph.push_scene(mut graph: Graph, move name: str) -> SceneId {
+    graph.scenes.alloc(Scene { name, items: [] })
+}
+
+pub fn Graph.push_source(mut graph: Graph, move source: Source) -> SourceId fails { Error } {
+    if source.kind is .Nested(scene) && !graph.scenes.contains(scene) { fail Error.UnknownScene }
+    graph.sources.alloc(move source)
+}
+
+/// Stacks `source` on top of `scene`, shown.
+pub fn Graph.push_item(mut graph: Graph, scene: SceneId, source: SourceId) -> ItemId fails { Error } {
+    if !graph.scenes.contains(scene) { fail Error.UnknownScene }
+    let .Some(shown) = graph.sources.get_view(source) else { fail Error.UnknownSource }
+    if shown.kind is .Nested(inner) && contains_scene(graph, inner, scene) { fail Error.Cycle }
+    let item = graph.items.alloc(.Some(Item { scene, source, visibility: .Shown }))
+    graph.scenes.update_at(scene) { mut s => s.items.push(item) }
+    item
+}
+
+pub fn Graph.scene_name(graph: Graph, scene: SceneId) -> Option<view str> {
+    let .Some(found) = graph.scenes.get_view(scene) else { return .None }
+    .Some(found.name)
+}
+
+pub fn Graph.source(graph: Graph, source: SourceId) -> Option<view Source> {
+    graph.sources.get_view(source)
+}
+
+pub fn Graph.item(graph: Graph, item: ItemId) -> Option<Item> { graph.items.get(item) ?? .None }
+
+/// The scene's items, bottom to top.
+pub fn Graph.items(graph: Graph, scene: SceneId) -> [ItemId] fails { Error } {
+    let .Some(found) = graph.scenes.get_view(scene) else { fail Error.UnknownScene }
+    found.items.view_of()
+}
+
+/// The scene `item` shows, when its source is a nested scene.
+pub fn Graph.nested_scene(graph: Graph, item: ItemId) -> Option<SceneId> {
+    let .Some(found) = graph.item(item) else { return .None }
+    if graph.sources.at_view(found.source).kind is .Nested(scene) { .Some(scene) } else { .None }
+}
+
+pub fn Graph.set_visibility(mut graph: Graph, item: ItemId, visibility: Visibility) fails { Error } {
+    let .Some(found) = graph.item(item) else { fail Error.UnknownItem }
+    graph.items.set_at(item, .Some(Item { visibility, ..found }))
+}
+
+/// Restacks `item` within its scene so it ends up at index `to`, counted from the bottom.
+pub fn Graph.move_item(mut graph: Graph, item: ItemId, to: u64) fails { Error } {
+    let .Some(found) = graph.item(item) else { fail Error.UnknownItem }
+    if to >= graph.scenes.at_view(found.scene).items.len() { fail Error.OutOfRange }
+    graph.scenes.update_at(found.scene) { mut s =>
+        s.items.retain { id => id != item }
+        s.items.insert(to, item) catch { NotFound => fail Error.OutOfRange }
+    }?
+}
+
+pub fn Graph.remove_item(mut graph: Graph, item: ItemId) -> Item fails { Error } {
+    let .Some(found) = graph.item(item) else { fail Error.UnknownItem }
+    graph.scenes.update_at(found.scene) { mut s => s.items.retain { id => id != item } }
+    graph.items.set_at(item, .None)
+    found
+}
+
+/// Whether `target` is `outer` or nested anywhere inside it.
+priv fn contains_scene(graph: Graph, outer: SceneId, target: SceneId) -> bool {
+    let seen: std.arena.Arena<SceneId, bool> = std.arena.Arena.filled(graph.scenes.len(), false)
+    let pending: Vec<SceneId> = [outer]
+    while (try pending.pop()).ok() is .Some(scene) {
+        if scene == target { return true }
+        if seen.at(scene) { continue }
+        seen.set_at(scene, true)
+        for item in graph.scenes.at_view(scene).items {
+            if graph.nested_scene(item) is .Some(inner) { pending.push(inner) }
+        }
+    }
+    false
+}

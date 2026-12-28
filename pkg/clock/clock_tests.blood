@@ -1,0 +1,139 @@
+namespace bloodstream.clock
+
+priv fn draw_timebase(mut t: std.Tape) -> Timebase fails { Error } {
+    Timebase.new(t.uint_span(1, 100_000).to_u32(), t.uint_span(1, 1_000_000_000).to_u32())?
+}
+
+priv fn draw_rounding(mut t: std.Tape) -> Rounding {
+    match t.pick(3) {
+        0 => .Down
+        1 => .Up
+        _ => .Nearest
+    }
+}
+
+test "ratios reduce to lowest terms" {
+    let base = Timebase.new(1_001, 60_060)?
+    assert base.num() == 1
+    assert base.den() == 60
+    assert FrameRate.new(60_000, 2_002)? == FrameRate.NTSC_29_97
+    assert FrameRate.new(std.u32.MAX, std.u32.MAX)? == FrameRate.new(1, 1)?
+}
+
+test "a zero term is refused on either side" {
+    assert (try Timebase.new(0, 1)) is .Err(.ZeroTerm)
+    assert (try Timebase.new(1, 0)) is .Err(.ZeroTerm)
+    assert (try FrameRate.new(0, 1)) is .Err(.ZeroTerm)
+    assert (try FrameRate.new(30, 0)) is .Err(.ZeroTerm)
+}
+
+test "a frame rate's timebase is its reciprocal" {
+    let base = FrameRate.NTSC_59_94.timebase()
+    assert base.num() == 1_001
+    assert base.den() == 60_000
+}
+
+test "frame rates order by speed, not by numerator" {
+    assert FrameRate.NTSC_29_97 < FrameRate.new(30, 1)?
+    assert FrameRate.new(25, 1)? > FrameRate.NTSC_23_976
+}
+
+test "rounding picks the documented neighbour on both sides of zero" {
+    let halves = Timebase.new(1, 2)?
+    let whole = Timebase.new(1, 1)?
+    let late = Pts.new(3, halves)
+    let early = Pts.new(-3, halves)
+    assert late.rescale(whole, .Down)?.ticks() == 1
+    assert late.rescale(whole, .Up)?.ticks() == 2
+    assert late.rescale(whole, .Nearest)?.ticks() == 2
+    assert early.rescale(whole, .Down)?.ticks() == -2
+    assert early.rescale(whole, .Up)?.ticks() == -1
+    assert early.rescale(whole, .Nearest)?.ticks() == -2
+}
+
+test "equality and order compare instants across timebases" {
+    let second = Pts.new(90_000, Timebase.MPEG)
+    assert second == Pts.new(1_000_000_000, Timebase.NANOS)
+    assert second < Pts.new(1_000_000_001, Timebase.NANOS)
+    assert Pts.new(-90_000, Timebase.MPEG) > Pts.new(-1_000_000_001, Timebase.NANOS)
+    assert Pts.new(-1, Timebase.MPEG) < Pts.new(0, Timebase.NANOS)
+}
+
+test "the extreme ticks compare exactly without overflowing" {
+    let slow = Timebase.new(std.u32.MAX, 1)?
+    let fast = Timebase.new(1, std.u32.MAX)?
+    assert Pts.new(std.i64.MAX, slow) > Pts.new(std.i64.MAX, fast)
+    assert Pts.new(std.i64.MIN, slow) < Pts.new(std.i64.MIN, fast)
+}
+
+test "an unrepresentable result fails instead of wrapping" {
+    let coarse = Timebase.new(1, 1)?
+    assert (try Pts.new(std.i64.MAX, coarse).rescale(Timebase.NANOS, .Down)) is .Err(.Overflow)
+    assert (try Pts.new(std.i64.MAX, coarse).add(1)) is .Err(.Overflow)
+    assert (try Pts.new(std.i64.MIN, Timebase.NANOS).since(Pts.new(1, Timebase.NANOS))) is .Err(.Overflow)
+    assert (try Pts.from_instant(std.time.Instant { ns: std.u64.MAX })) is .Err(.Overflow)
+}
+
+test "the most negative tick survives a rescale that keeps its magnitude" {
+    let half = Timebase.new(1, 2)?
+    let whole = Timebase.new(1, 1)?
+    assert Pts.new(std.i64.MIN, half).rescale(whole, .Down)?.ticks() == std.i64.MIN / 2
+    assert Pts.new(std.i64.MIN / 2, whole).rescale(half, .Down)?.ticks() == std.i64.MIN
+    assert (try Pts.new(std.i64.MIN / 2 - 1, whole).rescale(half, .Down)) is .Err(.Overflow)
+}
+
+test "a monotonic clock reading keeps its nanoseconds" {
+    let start = Pts.from_instant(std.time.Instant { ns: 5_000 })?
+    let end = Pts.from_instant(std.time.Instant { ns: 12_000 })?
+    assert end.since(start)? == std.time.nanos(7_000)
+    assert start.since(end)? == std.time.Duration { ns: -7_000 }
+}
+
+test "NTSC frames stay exact after a day of video" {
+    let day_of_frames: i64 = 5_178_816
+    let start = FrameRate.NTSC_59_94.frame_start(day_of_frames, Timebase.NANOS)?
+    // 5_178_816 * 1_001 / 60_000 s, rounded up to a whole nanosecond.
+    assert start.ticks() == 86_399_913_600_000
+}
+
+test "rescaling lands within one tick, on the side the rounding names" (seed: u64, mut t: std.Tape) {
+    let at = Pts.new(t.int_span(-1_000_000_000, 1_000_000_000), draw_timebase(mut t)?)
+    let base = draw_timebase(mut t)?
+    let down = at.rescale(base, .Down)?
+    let up = at.rescale(base, .Up)?
+    let nearest = at.rescale(base, .Nearest)?
+    assert down <= at
+    assert at <= up
+    assert up.ticks() - down.ticks() == (if down == at { 0 } else { 1 })
+    assert nearest.ticks() == down.ticks() || nearest.ticks() == up.ticks()
+}
+
+test "a trip through a finer multiple of the timebase loses nothing" (seed: u64, mut t: std.Tape) {
+    let den = t.uint_span(1, 90_000).to_u32()
+    let multiple = t.uint_span(1, 40_000).to_u32()
+    let coarse = Timebase.new(1, den)?
+    let fine = Timebase.new(1, den * multiple)?
+    let at = Pts.new(t.int_span(-1_000_000_000, 1_000_000_000), coarse)
+    let there = at.rescale(fine, draw_rounding(mut t))?
+    assert there == at
+    assert there.rescale(coarse, draw_rounding(mut t))?.ticks() == at.ticks()
+}
+
+test "frame_at inverts frame_start, and the tick before belongs to the previous frame" (seed: u64, mut t: std.Tape) {
+    let rate = FrameRate.new(t.uint_span(1, 240_000).to_u32(), t.uint_span(1_000, 1_001).to_u32())?
+    let base = if t.bool() { Timebase.NANOS } else { Timebase.MPEG }
+    let frame = t.int_span(-10_000_000, 10_000_000)
+    let start = rate.frame_start(frame, base)?
+    assert rate.frame_at(start)? == frame
+    assert rate.frame_at(start.add(-1)?)? == frame - 1
+}
+
+test "order is antisymmetric and agrees with equality" (seed: u64, mut t: std.Tape) {
+    let a = Pts.new(t.int_span(-50, 50), Timebase.new(t.uint_span(1, 6).to_u32(), t.uint_span(1, 6).to_u32())?)
+    let b = Pts.new(t.int_span(-50, 50), Timebase.new(t.uint_span(1, 6).to_u32(), t.uint_span(1, 6).to_u32())?)
+    let left = a.ticks() * a.timebase().num().to_i64() * b.timebase().den().to_i64()
+    let right = b.ticks() * b.timebase().num().to_i64() * a.timebase().den().to_i64()
+    assert (a < b) == (left < right)
+    assert (b < a) == (right < left)
+    assert (a == b) == (left == right)
+}

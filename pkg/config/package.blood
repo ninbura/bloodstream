@@ -1,0 +1,6 @@
+/// `bloodstream.config`: the saved studio profile and its operating-system priority policy.
+Package {
+    name: "bloodstream.config"
+    caps: []
+    deps: [Dep { name: "bloodstream.clock" }, Dep { name: "bloodstream.feed" }]
+}
