@@ -1,0 +1,43 @@
+/// Frames as the hub passes them around: a description and a token for the pixels, never the pixels.
+namespace bloodstream.feed
+
+/// Where a frame's pixels live. The token means something only to the pool that issued it, so with a
+/// pool per feed, read [[Lease.feed]] before releasing to know where the surface goes back.
+@derive(Copy, Eq, Show)
+pub enum Surface {
+    /// Host memory from a pooled slab.
+    CpuSlab { token: u64 }
+    /// A macOS `IOSurface`.
+    IoSurface { token: u64 }
+    /// A Linux DMA-BUF.
+    DmaBuf { token: u64 }
+}
+
+/// When a frame happened, in studio time.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    /// The constant-rate slot this frame fills.
+    pub number: i64
+    pub at: bloodstream.clock.Pts
+}
+
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub surface: Surface
+    pub format: Format
+    pub stamp: Stamp
+}
+
+/// A consumer's hold on one frame. The surface stays valid until the lease goes back through
+/// [[Hub.release]], even if the consumer unsubscribes or the feed is removed first.
+pub linear struct Lease {
+    priv feed: Id
+    priv subscription: Subscription.Id
+    priv slot: u64
+    priv frame: Frame
+}
+
+/// The feed that published the frame, which may have been removed since.
+pub fn Lease.feed(lease: Lease) -> Id { lease.feed }
+
+pub fn Lease.frame(lease: Lease) -> Frame { lease.frame }

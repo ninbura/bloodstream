@@ -1,0 +1,296 @@
+/// Every reachable state of a small hub, checked against a model that knows nothing of reference
+/// counts: a surface is free exactly when no queue and no lease holds it.
+namespace bloodstream.feed
+
+priv const POOL: u8 = 4
+
+/// Surfaces by number. Leases are sorted; queues are oldest first.
+@derive(Eq, Hash, Show)
+priv struct ModelReader {
+    priv waiting: Vec<u8>
+    priv leased: Vec<u8>
+}
+
+@derive(Eq, Hash, Show)
+priv struct ModelState {
+    priv feed: bool
+    /// Indexed by [[model_queue]].
+    priv readers: Vec<Option<ModelReader>>
+    /// Leases whose subscription ended first, sorted, once per lease.
+    priv orphans: Vec<u8>
+    priv free: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelAct {
+    PushFeed
+    RemoveFeed
+    Subscribe { reader: u64 }
+    Unsubscribe { reader: u64 }
+    Publish
+    Take { reader: u64 }
+    Release { reader: u64, surface: u8 }
+    ReleaseOrphan { surface: u8 }
+}
+
+@derive(Copy)
+priv struct HubModel {}
+
+priv fn model_queue(reader: u64) -> Queue {
+    if reader == 0 { Queue { depth: 2, on_full: .DropOldest } } else { Queue { depth: 1, on_full: .DropNewest } }
+}
+
+/// `xs` less one `gone`: two ended subscriptions can each still lease the same surface.
+priv fn without(xs: Vec<u8>, gone: u8) -> Vec<u8> {
+    let rest: Vec<u8> = []
+    let found = false
+    for x in xs {
+        if x == gone && !found { found = true } else { rest.push(x) }
+    }
+    rest
+}
+
+priv fn sorted_with(xs: Vec<u8>, extra: u8) -> Vec<u8> {
+    let all = xs.clone()
+    all.push(extra)
+    all.sort()
+    all
+}
+
+priv fn holds(state: ModelState, surface: u8) -> bool {
+    if state.orphans.contains(surface) { return true }
+    for slot in state.readers {
+        if slot is .Some(r) && (r.waiting.contains(surface) || r.leased.contains(surface)) { return true }
+    }
+    false
+}
+
+priv fn model_end(mut state: ModelState, reader: u64) {
+    if state.readers[reader] is .Some(r) {
+        for surface in r.leased.clone() {
+            state.orphans = sorted_with(state.orphans, surface)
+        }
+    }
+    state.readers[reader] = .None
+}
+
+impl verify.Model<ModelState, ModelAct> for HubModel {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState { feed: false, readers: [.None, .None], orphans: [], free: [n for n in 0..POOL] })
+    }
+
+    fn actions(m: Self, s: ModelState, mut out: Vec<ModelAct>) {
+        let all: Vec<ModelAct> = [.PushFeed, .RemoveFeed, .Publish]
+        for reader in 0..2 {
+            all.push(.Subscribe(reader))
+            all.push(.Unsubscribe(reader))
+            all.push(.Take(reader))
+            for surface in 0..POOL { all.push(.Release { reader, surface }) }
+        }
+        for surface in 0..POOL { all.push(.ReleaseOrphan(surface)) }
+        for act in all {
+            if verify.Model.step(m, s, act) is .Some(_) { out.push(act) }
+        }
+    }
+
+    fn step(_m: Self, s: ModelState, a: ModelAct) -> Option<ModelState> {
+        let next = s.clone()
+        match a {
+            .PushFeed => {
+                if s.feed { return .None }
+                next.feed = true
+            }
+            .RemoveFeed => {
+                if !s.feed { return .None }
+                next.feed = false
+                for reader in 0..2 { model_end(mut next, reader) }
+            }
+            .Subscribe(reader) => {
+                if !s.feed || s.readers[reader].is_some() { return .None }
+                next.readers[reader] = .Some(ModelReader { waiting: [], leased: [] })
+            }
+            .Unsubscribe(reader) => {
+                if s.readers[reader].is_none() { return .None }
+                model_end(mut next, reader)
+            }
+            .Publish => {
+                if !s.feed || s.free.is_empty() { return .None }
+                let surface = s.free[0]
+                for reader in 0..2 {
+                    let .Some(r) = s.readers[reader].clone() else { continue }
+                    let queue = model_queue(reader)
+                    if r.waiting.len() + r.leased.len() == queue.depth.to_u64() {
+                        if queue.on_full is .DropNewest || r.waiting.is_empty() { continue }
+                        r.waiting = r.waiting.slice(1, r.waiting.len())
+                    }
+                    r.waiting.push(surface)
+                    next.readers[reader] = .Some(r)
+                }
+            }
+            .Take(reader) => {
+                let .Some(r) = s.readers[reader].clone() else { return .None }
+                if !r.waiting.is_empty() {
+                    r.leased = sorted_with(r.leased, r.waiting[0])
+                    r.waiting = r.waiting.slice(1, r.waiting.len())
+                }
+                next.readers[reader] = .Some(r)
+            }
+            .Release { reader, surface } => {
+                let .Some(r) = s.readers[reader].clone() else { return .None }
+                if !r.leased.contains(surface) { return .None }
+                r.leased = without(r.leased, surface)
+                next.readers[reader] = .Some(r)
+            }
+            .ReleaseOrphan(surface) => {
+                if !s.orphans.contains(surface) { return .None }
+                next.orphans = without(s.orphans, surface)
+            }
+        }
+        next.free = [n for n in 0..POOL if !holds(next, n)]
+        .Some(next)
+    }
+}
+
+impl verify.Named<ModelAct> for HubModel {
+    fn action_name(_m: Self, a: ModelAct) -> str { "$a" }
+}
+
+/// The real hub behind a pool of `POOL` surfaces.
+priv struct HubSut {
+    priv hub: Hub
+    priv feed: Option<Id>
+    priv ids: Vec<Option<Subscription.Id>>
+    priv leases: Vec<HubSut.Held>
+    priv free: Vec<u8>
+}
+
+priv struct HubSut.Held {
+    /// `None` once the subscription ended.
+    priv reader: Option<u64>
+    priv lease: ParkedLease
+}
+
+priv fn HubSut.new() -> HubSut {
+    HubSut { hub: Hub.new(), feed: .None, ids: [.None, .None], leases: [], free: [n for n in 0..POOL] }
+}
+
+priv fn HubSut.orphan(mut sut: HubSut, reader: u64) {
+    sut.ids[reader] = .None
+    for lease in mut sut.leases {
+        if lease.reader == .Some(reader) { lease.reader = .None }
+    }
+}
+
+priv fn HubSut.release(mut sut: HubSut, reader: Option<u64>, surface: u8, mut released: Vec<Surface>) -> bool {
+    for i in 0..sut.leases.len() {
+        if sut.leases[i].reader != reader || surface_number(sut.leases[i].lease.frame.surface) != surface { continue }
+        let held = sut.leases.swap_remove(i) catch { NotFound {} => return false }
+        if sut.hub.release(move unpark(move held.lease)) is .Some(freed) { released.push(freed) }
+        return true
+    }
+    false
+}
+
+priv fn surface_number(surface: Surface) -> u8 { token_of(surface).to_u8() }
+
+priv fn HubSut.act(mut sut: HubSut, act: ModelAct, mut released: Vec<Surface>) -> bool fails { Error } {
+    match act {
+        .PushFeed => { sut.feed = .Some(sut.hub.push_feed(sample_format()?)) }
+        .RemoveFeed => {
+            let .Some(feed) = sut.feed else { return false }
+            sut.hub.remove_feed(feed, mut released)?
+            sut.feed = .None
+            for reader in 0..2 { sut.orphan(reader) }
+        }
+        .Subscribe(reader) => {
+            let .Some(feed) = sut.feed else { return false }
+            let subscription = Subscription { feed, consumer: .Encoder, queue: model_queue(reader) }
+            sut.ids[reader] = .Some(sut.hub.subscribe(subscription)?)
+        }
+        .Unsubscribe(reader) => {
+            let .Some(id) = sut.ids[reader] else { return false }
+            let live = sut.hub.stats(id)
+            if live != .Some(sut.hub.unsubscribe(id, mut released)?) { return false }
+            sut.orphan(reader)
+        }
+        .Publish => {
+            let .Some(feed) = sut.feed else { return false }
+            let surface = sut.free[0]
+            sut.free = without(sut.free, surface)
+            sut.hub.publish(feed, slab(surface.to_u64()), stamp(0), mut released)?
+        }
+        .Take(reader) => {
+            let .Some(id) = sut.ids[reader] else { return false }
+            match move sut.hub.take(id)? {
+                .Some(lease) => {
+                    sut.leases.push(HubSut.Held { reader: .Some(reader), lease: park(move lease) })
+                }
+                .None => {}
+            }
+        }
+        .Release { reader, surface } => return sut.release(.Some(reader), surface, mut released)
+        .ReleaseOrphan(surface) => return sut.release(.None, surface, mut released)
+    }
+    true
+}
+
+impl verify.Sut<ModelState, ModelAct> for HubSut {
+    fn reset(mut sut: Self) { sut = HubSut.new() }
+
+    fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
+        let released: Vec<Surface> = []
+        let done: Option<bool> = try sut.act(a, mut released)
+        if done != .Some(true) { fail verify.Refused {} }
+        // A surface handed back twice shows up twice here, which no model state has.
+        for surface in released { sut.free = sorted_with(sut.free, surface_number(surface)) }
+    }
+
+    fn observe(sut: Self) -> ModelState {
+        // What the model cannot see: the hub keeps nothing it no longer needs.
+        assert sut.hub.slots.len() + sut.free.len() == POOL.to_u64()
+        assert sut.hub.feeds.len() == (if sut.feed.is_some() { 1 } else { 0 })
+        assert sut.hub.readers.len() == [id for id in sut.ids if id.is_some()].len()
+        let state = ModelState { feed: sut.feed.is_some(), readers: [], orphans: [], free: sut.free.clone() }
+        for reader in 0..2 {
+            let .Some(id) = sut.ids[reader] else {
+                state.readers.push(.None)
+                continue
+            }
+            let .Some(waiting) = waiting_in(sut.hub, id) else {
+                state.readers.push(.None)
+                continue
+            }
+            let leased = held_by(sut, .Some(reader))
+            let .Some(stats) = sut.hub.stats(id) else { assert false; return state }
+            assert stats.waiting.to_u64() == waiting.len()
+            assert stats.leased.to_u64() == leased.len()
+            state.readers.push(.Some(ModelReader { waiting, leased }))
+        }
+        state.orphans = held_by(sut, .None)
+        state
+    }
+}
+
+/// Reads the queue in place, since the public API can only see a frame by taking it.
+priv fn waiting_in(hub: Hub, id: Subscription.Id) -> Option<Vec<u8>> {
+    let numbers: Vec<u8> = []
+    let at = reader_index(hub, id)?
+    for i in 0..hub.readers.values_view()[at].waiting.len() {
+        let .Some(raw) = hub.readers.values_view()[at].waiting.get(i) else { return .None }
+        numbers.push(surface_number(hub.slots.values_view()[slot_index(hub, raw)].frame.surface))
+    }
+    .Some(numbers)
+}
+
+priv fn held_by(sut: HubSut, reader: Option<u64>) -> Vec<u8> {
+    let numbers = [surface_number(held.lease.frame.surface) for held in sut.leases if held.reader == reader]
+    numbers.sort()
+    numbers
+}
+
+test "the hub matches the model from every reachable state" {
+    let spec = verify.spec<HubModel, ModelState, ModelAct>(HubModel {})
+    let space = spec.explore(.{ name: "feed_hub", deadlock: true })
+    let sut = HubSut.new()
+    spec.conform(space, mut sut, .{ name: "feed_hub" })
+}

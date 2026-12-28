@@ -38,39 +38,10 @@ test "pixels and matrix must agree on RGB" {
     assert (try Format.new(.Nv12, size, ColorSpace.SRGB, rate)) is .Err(.MatrixMismatch)
 }
 
-test "a hub hands each feed its own id and format" {
-    let hub = Hub.new()
-    let sdr = hub.push_feed(hd(.Nv12, ColorSpace.BT709)?)
-    let hdr = hub.push_feed(hd(.P010, ColorSpace.BT2100_HLG)?)
-    assert sdr != hdr
-    assert hub.format(sdr) is .Some(f) && f.pixel() is .Nv12
-    assert hub.format(hdr) is .Some(f) && f.color() == ColorSpace.BT2100_HLG
-}
-
-test "subscriptions reach only their own feed, in the order they were made" {
-    let hub = Hub.new()
-    let camera = hub.push_feed(hd(.Nv12, ColorSpace.BT709)?)
-    let screen = hub.push_feed(hd(.Bgra8, ColorSpace.SRGB)?)
-    let queue = Queue { depth: Depth(3), on_full: .DropOldest }
-    hub.subscribe(Subscription { feed: camera, consumer: .Encoder, queue })?
-    hub.subscribe(Subscription { feed: screen, consumer: .Compositor, queue })?
-    hub.subscribe(Subscription { feed: camera, consumer: .Replay, queue })?
-    let readers = hub.subscriptions(camera)
-    assert readers.len() == 2
-    assert readers[0].consumer is .Encoder
-    assert readers[1].consumer is .Replay
-    assert hub.subscriptions(screen).len() == 1
-}
-
-test "a feed id from a larger hub is refused, not misread" {
-    let large = Hub.new()
-    let _ = large.push_feed(hd(.Nv12, ColorSpace.BT709)?)
-    let stranger = large.push_feed(hd(.Nv12, ColorSpace.BT709)?)
-    let small = Hub.new()
-    let _ = small.push_feed(hd(.Nv12, ColorSpace.BT709)?)
-    let queue = Queue { depth: Depth(1), on_full: .DropNewest }
-    assert small.format(stranger) is .None
-    assert (try small.subscribe(Subscription { feed: stranger, consumer: .Encoder, queue })) is .Err(.UnknownFeed)
+test "admitting never overflows, whatever the counts" {
+    let queue = Queue { depth: Depth(1), on_full: .DropOldest }
+    assert queue.admit(std.u32.MAX, std.u32.MAX) is .EvictOldest
+    assert queue.admit(0, std.u32.MAX) is .Refuse
 }
 
 test "queue depth is bounded on both ends" {
@@ -78,29 +49,4 @@ test "queue depth is bounded on both ends" {
     assert Depth.check(1) is .Some(_)
     assert Depth.check(64) is .Some(_)
     assert Depth.check(65) is .None
-}
-
-test "a queue never exceeds its depth and keeps the frames its policy promises" (seed: u64, mut t: std.Tape) {
-    let depth = t.uint_span(1, 64).to_u32()
-    let on_full: OnFull = if t.bool() { .DropOldest } else { .DropNewest }
-    let queue = Queue { depth: Depth(depth), on_full }
-    let waiting: Vec<u64> = []
-    let arrived: u64 = 0
-    for _ in 0..t.uint_span(1, 200) {
-        if t.pick(4) == 0 && !waiting.is_empty() {
-            let _ = waiting.remove(0)?
-            continue
-        }
-        match queue.admit(waiting.len().to_u32()) {
-            .Accept => waiting.push(arrived)
-            .EvictOldest => {
-                let _ = waiting.remove(0)?
-                waiting.push(arrived)
-            }
-            .Refuse => assert waiting.len() == depth.to_u64()
-        }
-        if on_full is .DropOldest { assert waiting[waiting.len() - 1] == arrived }
-        arrived += 1
-        assert waiting.len() <= depth.to_u64()
-    }
 }

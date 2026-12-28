@@ -1,0 +1,363 @@
+namespace bloodstream.feed
+
+priv fn sample_format() -> Format fails { Error } {
+    Format.new(.Nv12, Resolution.new(1_920, 1_080)?, ColorSpace.BT709, bloodstream.clock.FrameRate.NTSC_59_94)?
+}
+
+priv fn stamp(number: i64) -> Stamp {
+    Stamp { number, at: bloodstream.clock.Pts.new(number, bloodstream.clock.Timebase.NANOS) }
+}
+
+priv fn slab(token: u64) -> Surface { .CpuSlab(token) }
+
+priv fn drop_oldest(depth: Depth) -> Queue { Queue { depth, on_full: .DropOldest } }
+
+priv fn drop_newest(depth: Depth) -> Queue { Queue { depth, on_full: .DropNewest } }
+
+/// Publishes slab `number` as frame `number`. Never fails, so it can run while a lease is out.
+priv fn publish(mut hub: Hub, feed: Id, number: u64, mut released: Vec<Surface>) {
+    hub.publish(feed, slab(number), stamp(number.to_i64()), mut released) catch { _ => assert false }
+}
+
+/// Takes and releases one frame, answering its number.
+priv fn read(mut hub: Hub, id: Subscription.Id, mut released: Vec<Surface>) -> Option<i64> fails { Error } {
+    match move hub.take(id)? {
+        .Some(lease) => {
+            let number = lease.frame().stamp.number
+            if hub.release(move lease) is .Some(surface) { released.push(surface) }
+            .Some(number)
+        }
+        .None => .None
+    }
+}
+
+test "each feed keeps its own format and subscriptions, oldest first" {
+    let hub = Hub.new()
+    let hd = sample_format()?
+    let screen_format = Format.new(.Bgra8, hd.resolution(), ColorSpace.SRGB, hd.rate())?
+    let camera = hub.push_feed(hd)
+    let screen = hub.push_feed(screen_format)
+    let encoder = hub.subscribe(Subscription { feed: camera, consumer: .Encoder, queue: drop_newest(3) })?
+    let compositor = hub.subscribe(Subscription { feed: screen, consumer: .Compositor, queue: drop_oldest(2) })?
+    let replay = hub.subscribe(Subscription { feed: camera, consumer: .Replay, queue: drop_newest(3) })?
+    assert hub.format(camera) == .Some(hd)
+    assert hub.format(screen) == .Some(screen_format)
+    assert hub.subscriptions(camera)? == [encoder, replay]
+    assert hub.subscriptions(screen)? == [compositor]
+    assert hub.subscription(replay) is .Some(s) && s.consumer is .Replay
+}
+
+test "a lease carries the frame as it was published" {
+    let hub = Hub.new()
+    let hd = sample_format()?
+    let feed = hub.push_feed(hd)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(1) })?
+    let released: Vec<Surface> = []
+    hub.publish(feed, .DmaBuf(7), stamp(42), mut released)?
+    let .Some(lease) = move hub.take(id)? else { assert false; return }
+    assert lease.frame() == Frame { surface: .DmaBuf(7), format: hd, stamp: stamp(42) }
+    assert released.is_empty()
+    assert lease.feed() == feed
+    assert hub.release(move lease) == .Some(Surface.DmaBuf(7))
+}
+
+test "a frame nobody reads comes straight back" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let released: Vec<Surface> = []
+    hub.publish(feed, slab(1), stamp(1), mut released)?
+    assert released == [slab(1)]
+}
+
+test "a surface comes back only when its last reader is done" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let encoder = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(2) })?
+    let replay = hub.subscribe(Subscription { feed, consumer: .Replay, queue: drop_newest(2) })?
+    let released: Vec<Surface> = []
+    hub.publish(feed, slab(1), stamp(1), mut released)?
+    assert read(mut hub, encoder, mut released)? == .Some(1)
+    assert released.is_empty()
+    assert read(mut hub, replay, mut released)? == .Some(1)
+    assert released == [slab(1)]
+}
+
+test "a stalled consumer drops its own frames and nobody else's" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let stalled = hub.subscribe(Subscription { feed, consumer: .VirtualCamera, queue: drop_newest(1) })?
+    let healthy = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(1) })?
+    let released: Vec<Surface> = []
+    for i in 0..100 {
+        let number = i.to_i64()
+        hub.publish(feed, slab(i), stamp(number), mut released)?
+        assert read(mut hub, healthy, mut released)? == .Some(number)
+    }
+    assert hub.stats(healthy) == .Some(Subscription.Stats { high_water: 1, taken: 100 })
+    assert hub.stats(stalled) == .Some(Subscription.Stats { waiting: 1, high_water: 1, refused: 99 })
+    assert released.len() == 99
+}
+
+test "leased frames count toward the depth, so nobody can drain the producer's pool" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_oldest(2) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    publish(mut hub, feed, 2, mut released)
+    let .Some(first) = move hub.take(id)? else { assert false; return }
+    publish(mut hub, feed, 3, mut released)
+    assert released == [slab(2)]
+    let .Some(third) = move (hub.take(id) catch { _ => { assert false; .None } }) else { assert false; return }
+    assert third.frame().stamp.number == 3
+    publish(mut hub, feed, 4, mut released)
+    assert released == [slab(2), slab(4)]
+    let expected = Subscription.Stats { leased: 2, high_water: 2, taken: 2, evicted: 1, refused: 1 }
+    assert hub.stats(id) == .Some(expected)
+    assert hub.release(move first) == .Some(slab(1))
+    assert hub.release(move third) == .Some(slab(3))
+}
+
+test "a lease outlives its subscription and its feed" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(2) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    publish(mut hub, feed, 2, mut released)
+    let .Some(lease) = move hub.take(id)? else { assert false; return }
+    hub.remove_feed(feed, mut released) catch { _ => assert false }
+    assert released == [slab(2)]
+    assert lease.feed() == feed
+    assert hub.release(move lease) == .Some(slab(1))
+}
+
+test "unsubscribing answers the final counts" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Replay, queue: drop_newest(2) })?
+    let released: Vec<Surface> = []
+    for i in 1..=4 { hub.publish(feed, slab(i), stamp(i.to_i64()), mut released)? }
+    let _ = read(mut hub, id, mut released)?
+    let expected = Subscription.Stats { waiting: 1, high_water: 2, taken: 1, refused: 2 }
+    assert hub.unsubscribe(id, mut released)? == expected
+    assert hub.subscriptions(feed)?.is_empty()
+}
+
+test "ids of ended feeds and subscriptions never name their successors" {
+    let hub = Hub.new()
+    let format = sample_format()?
+    let released: Vec<Surface> = []
+    let old_feed = hub.push_feed(format)
+    let old = hub.subscribe(Subscription { feed: old_feed, consumer: .Encoder, queue: drop_newest(1) })?
+    hub.remove_feed(old_feed, mut released)?
+    let feed = hub.push_feed(format)
+    let current = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(1) })?
+    assert old_feed != feed
+    assert old != current
+    assert hub.format(old_feed) is .None
+    assert hub.subscription(old) is .None
+    assert (try hub.subscriptions(old_feed)) is .Err(.UnknownFeed)
+    assert hub.stats(old) is .None
+    assert (try hub.publish(old_feed, slab(1), stamp(1), mut released)) is .Err(.UnknownFeed)
+    assert (try hub.remove_feed(old_feed, mut released)) is .Err(.UnknownFeed)
+    assert (try hub.unsubscribe(old, mut released)) is .Err(.UnknownSubscription)
+    assert (try read(mut hub, old, mut released)) is .Err(.UnknownSubscription)
+    let stale = Subscription { feed: old_feed, consumer: .Encoder, queue: drop_newest(1) }
+    assert (try hub.subscribe(stale)) is .Err(.UnknownFeed)
+    assert released.is_empty()
+}
+
+test "the high-water mark counts leased frames" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(3) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    let .Some(lease) = move hub.take(id)? else { assert false; return }
+    publish(mut hub, feed, 2, mut released)
+    assert hub.stats(id) == .Some(Subscription.Stats { waiting: 1, leased: 1, high_water: 2, taken: 1 })
+    let _ = hub.release(move lease)
+}
+
+priv fn assert_portable<T: ?Discard + std.Portable>() {}
+
+test "a hub behind a mutex hands out leases that can be parked until an encoder calls back" {
+    assert_portable<Hub>()
+    assert_portable<Lease>()
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(1) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    let shared = Shared.new_mutex(move hub)
+    let in_flight: std.SlotMap<Lease> = std.SlotMap.new()
+    let ticket: Option<std.SlotMap.Key<Lease>> = .None
+    match move (shared.with_mutex { mut hub => hub.take(id) catch { _ => { assert false; .None } } }) {
+        .Some(lease) => { ticket = .Some(in_flight.insert(move lease)) }
+        .None => {}
+    }
+    let returned: Option<Surface> = .None
+    if ticket is .Some(key) {
+        match move in_flight.remove(key) {
+            .Some(lease) => { returned = shared.with_mutex { mut hub => hub.release(move lease) } }
+            .None => {}
+        }
+    }
+    for lease in move in_flight.into_values() { let _ = shared.with_mutex { mut hub => hub.release(move lease) } }
+    shared.release_mutex()
+    assert returned == .Some(slab(1))
+}
+
+/// A lease in parts. Only a `linear` owner can hold one whole, and test fixtures are not `linear`.
+priv struct ParkedLease {
+    priv feed: Id
+    priv subscription: Subscription.Id
+    priv slot: u64
+    priv frame: Frame
+}
+
+priv fn park(move lease: Lease) -> ParkedLease {
+    let Lease { feed, subscription, slot, frame } = move lease
+    ParkedLease { feed, subscription, slot, frame }
+}
+
+priv fn unpark(move parked: ParkedLease) -> Lease {
+    Lease { feed: parked.feed, subscription: parked.subscription, slot: parked.slot, frame: parked.frame }
+}
+
+/// What one consumer should see, kept the slow and obvious way.
+priv struct Oracle {
+    priv id: Subscription.Id
+    priv queue: Queue
+    priv waiting: Vec<u64>
+    priv leases: Vec<ParkedLease>
+    priv stats: Subscription.Stats
+}
+
+priv fn Oracle.offer(mut oracle: Oracle, token: u64) {
+    if oracle.waiting.len() + oracle.leases.len() == oracle.queue.depth.to_u64() {
+        if oracle.queue.on_full is .DropNewest || oracle.waiting.is_empty() {
+            oracle.stats.refused += 1
+            return
+        }
+        oracle.waiting = oracle.waiting.slice(1, oracle.waiting.len())
+        oracle.stats.evicted += 1
+    }
+    oracle.waiting.push(token)
+    let kept = (oracle.waiting.len() + oracle.leases.len()).to_u32()
+    oracle.stats.high_water = std.num.max(oracle.stats.high_water, kept)
+}
+
+test "many consumers of any depth each see exactly what their own queue promises" (seed: u64, mut t: std.Tape) {
+    let hub = Hub.new()
+    let format = sample_format()?
+    let feeds = [hub.push_feed(format), hub.push_feed(format)]
+    let consumers: Vec<Vec<Oracle>> = [[], []]
+    for i in 0..feeds.len() {
+        for _ in 0..t.pick(5) {
+            let depth = Depth(t.uint_span(1, if t.bool() { 4 } else { 64 }).to_u32())
+            let queue = if t.bool() { drop_oldest(depth) } else { drop_newest(depth) }
+            let id = hub.subscribe(Subscription { feed: feeds[i], consumer: .Replay, queue })?
+            consumers[i].push(Oracle { id, queue, waiting: [], leases: [], stats: Subscription.Stats {} })
+        }
+    }
+    let published: u64 = 0
+    let released: Vec<Surface> = []
+    // Indexed by token.
+    let returned: Vec<bool> = []
+    for _ in 0..t.uint_span(1, 300) {
+        let i = t.pick(2)
+        let action = t.pick(4)
+        if action < 2 || consumers[i].is_empty() {
+            hub.publish(feeds[i], slab(published), stamp(published.to_i64()), mut released)?
+            returned.push(false)
+            for oracle in mut consumers[i] { oracle.offer(published) }
+            published += 1
+        } else {
+            let at = t.pick(consumers[i].len())
+            if action == 2 {
+                match move hub.take(consumers[i][at].id)? {
+                    .Some(lease) => {
+                        let parked = park(move lease)
+                        assert parked.feed == feeds[i]
+                        assert consumers[i][at].waiting[0] == token_of(parked.frame.surface)
+                        consumers[i][at].waiting = consumers[i][at].waiting.slice(1, consumers[i][at].waiting.len())
+                        consumers[i][at].leases.push(move parked)
+                        consumers[i][at].stats.taken += 1
+                    }
+                    .None => { assert consumers[i][at].waiting.is_empty() }
+                }
+            } else if !consumers[i][at].leases.is_empty() {
+                let parked = consumers[i][at].leases.swap_remove(t.pick(consumers[i][at].leases.len()))?
+                if hub.release(move unpark(move parked)) is .Some(surface) { released.push(surface) }
+            }
+        }
+        for surface in released {
+            assert !returned[token_of(surface)]
+            returned[token_of(surface)] = true
+        }
+        released.clear()
+        for row in consumers {
+            for oracle in row {
+                for token in oracle.waiting { assert !returned[token] }
+                for lease in oracle.leases { assert !returned[token_of(lease.frame.surface)] }
+                let waiting = oracle.waiting.len().to_u32()
+                let leased = oracle.leases.len().to_u32()
+                assert hub.stats(oracle.id) == .Some(Subscription.Stats { waiting, leased, ..oracle.stats })
+            }
+        }
+    }
+    for feed in feeds { hub.remove_feed(feed, mut released)? }
+    for row in move consumers {
+        for oracle in move row {
+            for parked in move oracle.leases {
+                if hub.release(move unpark(move parked)) is .Some(surface) { released.push(surface) }
+            }
+        }
+    }
+    for surface in released {
+        assert !returned[token_of(surface)]
+        returned[token_of(surface)] = true
+    }
+    for back in returned { assert back }
+    assert hub.slots.is_empty()
+}
+
+priv fn token_of(surface: Surface) -> u64 {
+    match surface { .CpuSlab(token) | .IoSurface(token) | .DmaBuf(token) => token }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cycle_without_allocating(
+    mut hub: Hub,
+    feed: Id,
+    readers: [Subscription.Id],
+    frames: i64,
+    mut released: Vec<Surface>,
+) -> bool fails { Error } {
+    for i in 0..frames {
+        released.clear()
+        hub.publish(feed, slab(i.to_u64()), stamp(i), mut released)?
+        for id in readers {
+            if !(read(mut hub, id, mut released)? is .Some(_)) { return false }
+        }
+    }
+    true
+}
+
+test "publishing and reading never touch the heap once warm" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let encoder = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(3) })?
+    let compositor = hub.subscribe(Subscription { feed, consumer: .Compositor, queue: drop_oldest(2) })?
+    let _ = hub.subscribe(Subscription { feed, consumer: .VirtualCamera, queue: drop_oldest(8) })?
+    let _ = hub.subscribe(Subscription { feed, consumer: .Replay, queue: drop_newest(8) })?
+    let released: Vec<Surface> = Vec.with_capacity(16)
+    for i in 0..32 {
+        hub.publish(feed, slab(i), stamp(i.to_i64()), mut released)?
+        let _ = read(mut hub, encoder, mut released)?
+        let _ = read(mut hub, compositor, mut released)?
+    }
+    assert cycle_without_allocating(mut hub, feed, [encoder, compositor], 240, mut released)?
+}

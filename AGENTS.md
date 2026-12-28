@@ -22,6 +22,7 @@ Maintainers keep planning, architecture, and workflow notes in `bloodstream-lab`
 
 Use a separate `--db` per worktree so concurrent branches never contend on a Blood store.
 
+- **Fresh checkout:** run `blood pkg fetch` once to download the packages pinned in `package.lock`.
 - **Inner loop:** edit and run targeted `blood test` (runs only reaching tests; fast).
 - **Finish gate (once before opening a PR):**
 

@@ -28,7 +28,7 @@ pub fn Target.scaler_from(target: Target, canvas: bloodstream.feed.Resolution) -
 /// Draws one scene into its own canvas-sized surface.
 @derive(Eq, Show)
 pub struct Pass {
-    pub scene: bloodstream.scene.SceneId
+    pub scene: bloodstream.scene.Id
     /// The scene's shown items, bottom to top.
     pub draws: Vec<bloodstream.scene.ItemId>
 }
@@ -43,7 +43,7 @@ pub struct Plan {
 /// once.
 pub fn Plan.new(
     graph: bloodstream.scene.Graph,
-    program: bloodstream.scene.SceneId,
+    program: bloodstream.scene.Id,
     canvas: bloodstream.feed.Resolution,
     move targets: Vec<Target>,
 ) -> Plan fails { Error } {
@@ -67,10 +67,10 @@ priv struct Open {
 
 priv fn order_passes(
     graph: bloodstream.scene.Graph,
-    program: bloodstream.scene.SceneId,
+    program: bloodstream.scene.Id,
 ) -> Vec<Pass> fails { Error } {
     let done: Vec<Pass> = []
-    let seen: Set<bloodstream.scene.SceneId> = Set.new()
+    let seen: Set<bloodstream.scene.Id> = Set.new()
     seen.insert(program)
     let open: Vec<Open> = [Open { pass: shown_items(graph, program)?, next: 0 }]
     while (try open.pop()).ok() is .Some(top) {
@@ -88,7 +88,7 @@ priv fn order_passes(
     done
 }
 
-priv fn shown_items(graph: bloodstream.scene.Graph, scene: bloodstream.scene.SceneId) -> Pass fails { Error } {
+priv fn shown_items(graph: bloodstream.scene.Graph, scene: bloodstream.scene.Id) -> Pass fails { Error } {
     let items = graph.items(scene) catch {
         bloodstream.scene.Error.UnknownScene
         | bloodstream.scene.Error.UnknownSource
