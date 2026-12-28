@@ -10,8 +10,8 @@ priv fn target(width: u32, height: u32) -> Target
 
 priv fn nest(
     mut graph: bloodstream.scene.Graph,
-    outer: bloodstream.scene.SceneId,
-    inner: bloodstream.scene.SceneId,
+    outer: bloodstream.scene.Id,
+    inner: bloodstream.scene.Id,
 ) -> bloodstream.scene.ItemId fails { bloodstream.scene.Error } {
     let source = graph.push_source(bloodstream.scene.Source { name: "nested", kind: .Nested(inner) })?
     graph.push_item(outer, source)?
@@ -69,7 +69,7 @@ test "a scene nested along two paths is drawn once, before both users" {
 
 test "every nested scene is drawn exactly once, before any scene that shows it" (seed: u64, mut t: std.Tape) {
     let graph = bloodstream.scene.Graph.new()
-    let scenes: Vec<bloodstream.scene.SceneId> = []
+    let scenes: Vec<bloodstream.scene.Id> = []
     for i in 0..7 { scenes.push(graph.push_scene("scene $i")) }
     for _ in 0..t.uint_span(0, 25) {
         let outer = scenes[t.pick(scenes.len())]
@@ -81,7 +81,7 @@ test "every nested scene is drawn exactly once, before any scene that shows it" 
     }
     let size = target(1_920, 1_080)?
     let plan = Plan.new(graph, scenes[0], size.format.resolution(), [size])?
-    let drawn: Vec<bloodstream.scene.SceneId> = []
+    let drawn: Vec<bloodstream.scene.Id> = []
     for pass in plan.passes() {
         assert !drawn.contains(pass.scene)
         for item in pass.draws {

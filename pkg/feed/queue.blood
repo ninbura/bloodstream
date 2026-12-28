@@ -1,0 +1,61 @@
+/// Consumers and the bounded queues they read a feed through.
+namespace bloodstream.feed
+
+@derive(Copy, Eq, Show)
+pub enum Consumer { Compositor, Encoder, Replay, VirtualCamera }
+
+/// Frames a consumer may keep from the producer's pool, waiting and leased together.
+pub type Depth = u32 where self >= 1 && self <= 64
+
+@derive(Copy, Eq, Show)
+pub enum OnFull {
+    /// Keep the consumer current: evict the oldest waiting frame. With every frame leased there is
+    /// nothing to evict, and the arriving frame is refused.
+    DropOldest
+    /// Keep what is queued: refuse the arriving frame.
+    DropNewest
+}
+
+@derive(Copy, Eq, Show)
+pub enum Admission { Accept, EvictOldest, Refuse }
+
+/// One consumer's bounded queue. A full queue drops frames; it never makes the feed wait.
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    pub depth: Depth
+    pub on_full: OnFull
+}
+
+/// What to do with a frame arriving while `waiting` frames are queued and `leased` are in use.
+pub fn Queue.admit(queue: Queue, waiting: u32, leased: u32) -> Admission {
+    if waiting + leased < queue.depth { return .Accept }
+    if queue.on_full is .DropOldest && waiting > 0 { .EvictOldest } else { .Refuse }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Subscription {
+    pub feed: Id
+    pub consumer: Consumer
+    pub queue: Queue
+}
+
+/// Names one subscription until it ends, and nothing after that.
+@derive(Copy, Eq, Hash, Show)
+pub struct Subscription.Id {
+    priv raw: u64
+}
+
+/// Every frame published to a subscription is counted once: it was `taken`, `evicted` or `refused`,
+/// or it is still `waiting`.
+@derive(Copy, Eq, Show)
+pub struct Subscription.Stats {
+    pub waiting: u32 = 0
+    pub leased: u32 = 0
+    /// Most frames ever kept at once, waiting and leased together.
+    pub high_water: u32 = 0
+    pub taken: u64 = 0
+    /// Queued, then dropped for a newer frame.
+    pub evicted: u64 = 0
+    /// Dropped on arrival.
+    pub refused: u64 = 0
+}

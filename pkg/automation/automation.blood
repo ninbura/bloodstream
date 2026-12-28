@@ -10,9 +10,9 @@ pub enum Error {
 /// Something that just happened in the studio.
 @derive(Copy, Eq, Show)
 pub enum Event {
-    SceneEntered { scene: bloodstream.scene.SceneId }
-    FeedLost { feed: bloodstream.feed.FeedId }
-    FeedRestored { feed: bloodstream.feed.FeedId }
+    SceneEntered { scene: bloodstream.scene.Id }
+    FeedLost { feed: bloodstream.feed.Id }
+    FeedRestored { feed: bloodstream.feed.Id }
 }
 
 @derive(Copy, Eq, Show)
@@ -31,7 +31,7 @@ pub fn Trigger.matches(trigger: Trigger, event: Event) -> bool {
 
 @derive(Copy, Eq, Show)
 pub enum Action {
-    SwitchScene { scene: bloodstream.scene.SceneId }
+    SwitchScene { scene: bloodstream.scene.Id }
     SetVisibility { item: bloodstream.scene.ItemId, visibility: bloodstream.scene.Visibility }
     /// Saves the last `length` of every replay buffer.
     SaveReplay { length: std.time.Duration }

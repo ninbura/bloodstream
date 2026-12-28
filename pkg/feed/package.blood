@@ -1,6 +1,7 @@
-/// `bloodstream.feed`: feed identity, frame formats and the contract between a feed and its consumers.
+/// `bloodstream.feed`: live feeds, their refcounted frames, and the bounded queues consumers read them from.
 Package {
     name: "bloodstream.feed"
     caps: []
     deps: [Dep { name: "bloodstream.clock" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

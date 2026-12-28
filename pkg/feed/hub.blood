@@ -1,4 +1,4 @@
-/// Feeds, and the consumers that read them before any compositing happens.
+/// Live feeds, and the consumers that read them before any compositing happens.
 namespace bloodstream.feed
 
 @derive(Copy, Eq, Show)
@@ -11,76 +11,218 @@ pub enum Error {
     SplitChroma
     /// RGB pixels with a YUV matrix, or the reverse.
     MatrixMismatch
-    /// The id was not issued by this hub.
+    /// The feed was removed.
     UnknownFeed
+    /// The subscription ended, or its feed was removed.
+    UnknownSubscription
 }
 
-@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
-pub struct FeedId {
-    priv raw: std.NonMaxU32
+/// Names one feed until it is removed, and nothing after that.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id {
+    priv raw: u64
 }
 
-@derive(Copy, Eq, Show)
-pub enum Consumer { Compositor, Encoder, Replay, VirtualCamera }
-
-/// Frames a consumer may hold before `OnFull` applies.
-pub type Depth = u32 where self >= 1 && self <= 64
-
-@derive(Copy, Eq, Show)
-pub enum OnFull {
-    /// Keep the consumer current: evict the oldest waiting frame.
-    DropOldest
-    /// Keep what is queued: refuse the arriving frame.
-    DropNewest
+priv struct Hub.Feed {
+    priv format: Format
+    /// Oldest first.
+    priv subscriptions: Vec<Subscription.Id>
 }
 
-@derive(Copy, Eq, Show)
-pub enum Admission { Accept, EvictOldest, Refuse }
-
-/// One consumer's bounded queue. A full queue drops frames; it never makes the feed wait.
-@derive(Copy, Eq, Show)
-pub struct Queue {
-    pub depth: Depth
-    pub on_full: OnFull
+priv struct Hub.Reader {
+    priv subscription: Subscription
+    /// Slot keys, oldest first.
+    priv waiting: std.VecDeque<u64>
+    /// `waiting` is filled in on read.
+    priv stats: Subscription.Stats
 }
 
-/// What to do with a frame arriving while `waiting` frames are queued.
-pub fn Queue.admit(queue: Queue, waiting: u32) -> Admission {
-    if waiting < queue.depth { return .Accept }
-    match queue.on_full {
-        .DropOldest => .EvictOldest
-        .DropNewest => .Refuse
-    }
+/// A frame in use. `references` counts the queues it waits in plus its leases, and is never zero
+/// between hub calls.
+priv struct Hub.Slot {
+    priv frame: Frame
+    priv references: u32
 }
 
-@derive(Copy, Eq, Show)
-pub struct Subscription {
-    pub feed: FeedId
-    pub consumer: Consumer
-    pub queue: Queue
-}
-
-/// Every live feed and who reads it. One feed may have any number of consumers, including several
-/// of the same kind.
+/// Fans each feed's frames out to any number of consumers, including several of the same kind.
+///
+/// No call waits, so a slow consumer only ever drops its own frames. Each published surface comes
+/// back exactly once, from the call that drops its last reference. To use a hub from several
+/// threads, put it behind a `Mutex` and recycle returned surfaces outside the lock.
+///
+/// Ids and leases belong to the hub that issued them; another hub may mistake them for its own.
 pub struct Hub {
-    priv formats: std.arena.Arena<FeedId, Format>
-    priv subscriptions: Vec<Subscription>
+    priv feeds: std.SlotMap<Hub.Feed>
+    priv readers: std.SlotMap<Hub.Reader>
+    priv slots: std.SlotMap<Hub.Slot>
 }
 
 pub fn Hub.new() -> Hub {
-    Hub { formats: std.arena.Arena.new(), subscriptions: [] }
+    Hub { feeds: std.SlotMap.new(), readers: std.SlotMap.new(), slots: std.SlotMap.new() }
 }
 
-pub fn Hub.push_feed(mut hub: Hub, format: Format) -> FeedId { hub.formats.alloc(format) }
+pub fn Hub.push_feed(mut hub: Hub, format: Format) -> Id {
+    Id { raw: hub.feeds.insert(Hub.Feed { format, subscriptions: [] }).raw() }
+}
 
-pub fn Hub.format(hub: Hub, feed: FeedId) -> Option<Format> { hub.formats.get(feed) }
+/// Ends the feed and its subscriptions, dropping frames still waiting. To let consumers finish
+/// those, stop publishing and wait until every queue is empty first.
+pub fn Hub.remove_feed(mut hub: Hub, feed: Id, mut released: Vec<Surface>) fails { Error } {
+    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Feed>(feed.raw) else { fail Error.UnknownFeed }
+    let .Some(removed) = hub.feeds.remove(key) else { fail Error.UnknownFeed }
+    for id in removed.subscriptions { let _ = hub.end(id, mut released)? }
+}
 
-pub fn Hub.subscribe(mut hub: Hub, subscription: Subscription) fails { Error } {
-    if !hub.formats.contains(subscription.feed) { fail Error.UnknownFeed }
-    hub.subscriptions.push(subscription)
+pub fn Hub.format(hub: Hub, feed: Id) -> Option<Format> {
+    if feed_index(hub, feed) is .Some(at) { .Some(hub.feeds.values_view()[at].format) } else { .None }
+}
+
+/// The subscription sees frames published from now on.
+pub fn Hub.subscribe(mut hub: Hub, subscription: Subscription) -> Subscription.Id fails { Error } {
+    let .Some(at) = feed_index(hub, subscription.feed) else { fail Error.UnknownFeed }
+    let waiting = std.VecDeque.with_capacity(subscription.queue.depth.to_u64())
+    let key = hub.readers.insert(Hub.Reader { subscription, waiting, stats: Subscription.Stats {} })
+    let id = Subscription.Id { raw: key.raw() }
+    let feeds = hub.feeds.values_mut()
+    feeds[at].subscriptions.push(id)
+    id
+}
+
+/// Drops the frames still waiting and answers the final counts, with those frames in `waiting`.
+/// Leases already taken stay valid.
+pub fn Hub.unsubscribe(
+    mut hub: Hub,
+    id: Subscription.Id,
+    mut released: Vec<Surface>,
+) -> Subscription.Stats fails { Error } {
+    let .Some(subscription) = hub.subscription(id) else { fail Error.UnknownSubscription }
+    if feed_index(hub, subscription.feed) is .Some(at) {
+        let feeds = hub.feeds.values_mut()
+        feeds[at].subscriptions.retain { other => other != id }
+    }
+    hub.end(id, mut released)?
+}
+
+priv fn Hub.end(
+    mut hub: Hub,
+    id: Subscription.Id,
+    mut released: Vec<Surface>,
+) -> Subscription.Stats fails { Error } {
+    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Reader>(id.raw) else { fail Error.UnknownSubscription }
+    let .Some(reader) = hub.readers.remove(key) else { fail Error.UnknownSubscription }
+    let stats = reader.stats()
+    while reader.waiting.pop_front() is .Some(slot) { hub.drop_reference(slot, mut released) }
+    stats
 }
 
 /// The feed's subscriptions, oldest first.
-pub fn Hub.subscriptions(hub: Hub, feed: FeedId) -> Vec<Subscription> {
-    [s for s in hub.subscriptions if s.feed == feed]
+pub fn Hub.subscriptions(hub: Hub, feed: Id) -> Vec<Subscription.Id> {
+    if feed_index(hub, feed) is .Some(at) { hub.feeds.values_view()[at].subscriptions.clone() } else { [] }
+}
+
+pub fn Hub.subscription(hub: Hub, id: Subscription.Id) -> Option<Subscription> {
+    if reader_index(hub, id) is .Some(at) { .Some(hub.readers.values_view()[at].subscription) } else { .None }
+}
+
+pub fn Hub.stats(hub: Hub, id: Subscription.Id) -> Option<Subscription.Stats> {
+    if reader_index(hub, id) is .Some(at) { .Some(hub.readers.values_view()[at].stats()) } else { .None }
+}
+
+/// Offers a frame to every subscription of `feed`. Appends each surface this freed to `released`:
+/// evicted ones, and `surface` itself when nobody kept it. On failure the caller still owns
+/// `surface`.
+pub fn Hub.publish(
+    mut hub: Hub,
+    feed: Id,
+    surface: Surface,
+    stamp: Stamp,
+    mut released: Vec<Surface>,
+) fails { Error } {
+    let .Some(at) = feed_index(hub, feed) else { fail Error.UnknownFeed }
+    let format = hub.feeds.values_view()[at].format
+    // The producer's own reference, so the slot outlives the loop.
+    let slot = hub.slots.insert(Hub.Slot { frame: Frame { surface, format, stamp }, references: 1 }).raw()
+    for i in 0..hub.feeds.values_view()[at].subscriptions.len() {
+        let id = hub.feeds.values_view()[at].subscriptions[i]
+        let .Some(reader) = reader_index(hub, id) else { continue }
+        let readers = hub.readers.values_mut()
+        let (kept, evicted) = readers[reader].offer(slot)
+        if kept {
+            let held = slot_index(hub, slot)
+            let slots = hub.slots.values_mut()
+            slots[held].references += 1
+        }
+        if evicted is .Some(oldest) { hub.drop_reference(oldest, mut released) }
+    }
+    hub.drop_reference(slot, mut released)
+}
+
+/// Queues or refuses an arriving frame: whether it was kept, and the frame evicted to make room.
+priv fn Hub.Reader.offer(mut reader: Hub.Reader, slot: u64) -> (bool, Option<u64>) {
+    let evicted: Option<u64> = .None
+    match reader.subscription.queue.admit(reader.waiting.len().to_u32(), reader.stats.leased) {
+        .Accept => {}
+        .EvictOldest => {
+            evicted = reader.waiting.pop_front()
+            reader.stats.evicted += 1
+        }
+        .Refuse => {
+            reader.stats.refused += 1
+            return (false, .None)
+        }
+    }
+    reader.waiting.push_back(slot)
+    let kept = reader.waiting.len().to_u32() + reader.stats.leased
+    reader.stats.high_water = std.num.max(reader.stats.high_water, kept)
+    (true, evicted)
+}
+
+priv fn Hub.Reader.stats(reader: Hub.Reader) -> Subscription.Stats {
+    Subscription.Stats { waiting: reader.waiting.len().to_u32(), ..reader.stats }
+}
+
+/// Leases the oldest waiting frame, or answers `None` when there is none yet.
+pub fn Hub.take(mut hub: Hub, id: Subscription.Id) -> Option<Lease> fails { Error } {
+    let .Some(at) = reader_index(hub, id) else { fail Error.UnknownSubscription }
+    let readers = hub.readers.values_mut()
+    let .Some(slot) = readers[at].waiting.pop_front() else { return .None }
+    readers[at].stats.leased += 1
+    readers[at].stats.taken += 1
+    // The queue's reference becomes the lease's.
+    let frame = hub.slots.values_view()[slot_index(hub, slot)].frame
+    .Some(Lease { subscription: id, slot, frame })
+}
+
+/// Ends a lease, appending its surface to `released` when nobody else needs the frame.
+pub fn Hub.release(mut hub: Hub, move lease: Lease, mut released: Vec<Surface>) {
+    let Lease { subscription, slot, frame: _ } = move lease
+    if reader_index(hub, subscription) is .Some(at) {
+        let readers = hub.readers.values_mut()
+        readers[at].stats.leased -= 1
+    }
+    hub.drop_reference(slot, mut released)
+}
+
+priv fn Hub.drop_reference(mut hub: Hub, slot: u64, mut released: Vec<Surface>) {
+    let at = slot_index(hub, slot)
+    let slots = hub.slots.values_mut()
+    slots[at].references -= 1
+    if slots[at].references > 0 { return }
+    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Slot>(slot) else { return }
+    if hub.slots.remove(key) is .Some(freed) { released.push(freed.frame.surface) }
+}
+
+/// Traps for a slot without references: every key the hub keeps or leases out holds one.
+priv fn slot_index(hub: Hub, slot: u64) -> u64 {
+    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Slot>(slot) else { assert false; return 0 }
+    let .Some(at) = hub.slots.index_of(key) else { assert false; return 0 }
+    at
+}
+
+priv fn feed_index(hub: Hub, feed: Id) -> Option<u64> {
+    hub.feeds.index_of(std.SlotMap.Key.from_raw<Hub.Feed>(feed.raw)?)
+}
+
+priv fn reader_index(hub: Hub, id: Subscription.Id) -> Option<u64> {
+    hub.readers.index_of(std.SlotMap.Key.from_raw<Hub.Reader>(id.raw)?)
 }

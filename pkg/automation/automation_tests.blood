@@ -2,10 +2,10 @@ namespace bloodstream.automation
 
 @derive(Copy)
 priv struct Studio {
-    priv live: bloodstream.scene.SceneId
-    priv away: bloodstream.scene.SceneId
-    priv camera: bloodstream.feed.FeedId
-    priv screen: bloodstream.feed.FeedId
+    priv live: bloodstream.scene.Id
+    priv away: bloodstream.scene.Id
+    priv camera: bloodstream.feed.Id
+    priv screen: bloodstream.feed.Id
 }
 
 priv fn studio() -> Studio fails { bloodstream.feed.Error } {

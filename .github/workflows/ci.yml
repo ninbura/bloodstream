@@ -66,6 +66,8 @@ jobs:
         run: |
           blood --version
           clang --version
+      - name: Fetch locked packages
+        run: blood pkg fetch
       - name: Check
         run: blood --db "$RUNNER_TEMP/blood-db" check
       - name: Lint

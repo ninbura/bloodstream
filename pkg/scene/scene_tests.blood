@@ -4,7 +4,7 @@ priv fn push_color(mut graph: Graph, move name: str) -> SourceId fails { Error }
     graph.push_source(Source { name, kind: .Color { red: 0, green: 0, blue: 0, alpha: 255 } })?
 }
 
-priv fn push_nested(mut graph: Graph, scene: SceneId) -> SourceId fails { Error } {
+priv fn push_nested(mut graph: Graph, scene: Id) -> SourceId fails { Error } {
     graph.push_source(Source { name: "nested", kind: .Nested(scene) })?
 }
 
@@ -105,7 +105,7 @@ test "one scene may be nested twice without being a cycle" {
 
 test "random edits keep every stack consistent and the nesting acyclic" (seed: u64, mut t: std.Tape) {
     let graph = Graph.new()
-    let scenes: Vec<SceneId> = []
+    let scenes: Vec<Id> = []
     let sources: Vec<SourceId> = [push_color(mut graph, "fill")?]
     for i in 0..5 {
         let scene = graph.push_scene("scene $i")
@@ -142,7 +142,7 @@ test "random edits keep every stack consistent and the nesting acyclic" (seed: u
 }
 
 /// Bounded depth-first oracle, independent of the graph's own cycle check.
-priv fn reaches_within(graph: Graph, from: SceneId, target: SceneId, steps: u64) -> bool {
+priv fn reaches_within(graph: Graph, from: Id, target: Id, steps: u64) -> bool {
     if from == target { return true }
     if steps == 0 { return false }
     let items = graph.items(from) ?? []
