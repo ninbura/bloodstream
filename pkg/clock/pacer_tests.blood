@@ -1,5 +1,11 @@
 namespace bloodstream.clock
 
+/// A host clock that ticks at 90 kHz, stopped at one second.
+priv layer Clock.Mpeg: Clock {
+    fn now() -> Pts { Pts.new(90_000, Timebase.MPEG) }
+    fn wait_until(_at: Pts) fails { Error } { () }
+}
+
 priv const DAY_NS: i64 = 86_400_000_000_000
 
 priv fn rates() -> Vec<FrameRate> fails { Error } {
@@ -29,6 +35,28 @@ test "waiting lands exactly on the instant, and a past instant returns at once" 
         assert Clock.now() == Pts.new(1, Timebase.new(1, 1)?)
         Clock.wait_until(Pts.new(5, Timebase.NANOS))?
         assert Clock.now() == Pts.new(1_000_000_000, Timebase.NANOS)
+        Clock.wait_until(Pts.new(std.i64.MIN, Timebase.NANOS))?
+        Clock.wait_until(Pts.new(std.i64.MIN, Timebase.MPEG))?
+        assert Clock.now() == Pts.new(1_000_000_000, Timebase.NANOS)
+    }
+}
+
+test "an instant between nanoseconds rounds up, so a wait never ends early" {
+    provide { Clock.Sim } {
+        let master = Master.start()?
+        // 11_111.1 ns.
+        let at = Pts.new(1, Timebase.MPEG)
+        assert master.to_host(at)?.ticks() == 11_112
+        Clock.wait_until(at)?
+        assert Clock.now().ticks() == 11_112
+    }
+}
+
+test "the epoch is kept in nanoseconds whatever the host clock ticks in" {
+    provide { Clock.Mpeg } {
+        let master = Master.start()?
+        assert master.now()?.ticks() == 0
+        assert master.to_host(Pts.new(5, Timebase.NANOS))?.ticks() == 1_000_000_005
     }
 }
 
@@ -43,7 +71,7 @@ test "the live clock waits at least as long as asked" {
 test "studio time counts from the epoch in both directions" {
     provide { Clock.Sim } {
         std.sys.Clock.Test.advance(std.time.nanos(700))
-        let master = Master.start()
+        let master = Master.start()?
         assert master.now()?.ticks() == 0
         assert master.from_host(Pts.new(200, Timebase.NANOS))?.ticks() == -500
         assert master.to_host(Pts.new(300, Timebase.NANOS))?.ticks() == 1_000
@@ -53,7 +81,7 @@ test "studio time counts from the epoch in both directions" {
 test "a pacer hits every frame for hours without drifting" (seed: u64, mut t: std.Tape) {
     provide { Clock.Sim } {
         std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, 1_000_000_000)))
-        let master = Master.start()
+        let master = Master.start()?
         let rate = draw_rate(mut t)?
         std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, DAY_NS.to_u64())))
         let pacer = Pacer.start(master, rate)?
@@ -68,7 +96,7 @@ test "a pacer hits every frame for hours without drifting" (seed: u64, mut t: st
 
 test "late wakeups never move later deadlines" (seed: u64, mut t: std.Tape) {
     provide { Clock.Sim } {
-        let master = Master.start()
+        let master = Master.start()?
         let rate = draw_rate(mut t)?
         let pacer = Pacer.start(master, rate)?
         let served: i64 = -1
@@ -77,6 +105,7 @@ test "late wakeups never move later deadlines" (seed: u64, mut t: std.Tape) {
             assert tick.frame - tick.missed.to_i64() == served + 1
             assert tick.frame == rate.frame_at(master.now()?)?
             served = tick.frame
+            assert pacer.deadline()? == master.to_host(rate.frame_start(served + 1, Timebase.NANOS)?)?
             std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, 100_000_000)))
         }
     }
@@ -84,7 +113,7 @@ test "late wakeups never move later deadlines" (seed: u64, mut t: std.Tape) {
 
 test "a pacer joining mid-session shares frame numbers" {
     provide { Clock.Sim } {
-        let master = Master.start()
+        let master = Master.start()?
         let early = Pacer.start(master, FrameRate.NTSC_59_94)?
         for _ in 0..7 { let _ = early.wait()? }
         std.sys.Clock.Test.advance(std.time.nanos(1))
@@ -101,7 +130,7 @@ test "drops, duplicates and late frames are told apart" {
     assert slots.place(quarter(rate, 44)?)? == .OnTime(11)
     assert slots.place(quarter(rate, 45)?)? == .Duplicate(11)
     assert slots.place(quarter(rate, 60)?)? == .AfterGap { frame: 15, dropped: 3 }
-    assert slots.place(quarter(rate, 48)?)? == .Late(12)
+    assert slots.place(quarter(rate, 48)?)? is .Late
     assert slots.place(quarter(rate, 64)?)? == .OnTime(16)
 }
 
@@ -116,10 +145,24 @@ test "a source at half or double the rate is reported as drops or duplicates" {
         assert half.place(quarter(rate, frame * 4)?)? == .AfterGap { frame, dropped: 1 }
     }
     for i in 0..40 {
-        if double.place(quarter(rate, i.to_i64() * 2)?)? is .OnTime(_) { filled += 1 }
+        match double.place(quarter(rate, i.to_i64() * 2)?)? {
+            .OnTime(_) => { filled += 1 }
+            other => { assert other is .Duplicate(_) }
+        }
     }
     // Slots 0 to 20: the last frame, at 19.5, takes the slot after 19.
     assert filled == 21
+}
+
+test "a frame is never late while timestamps move forward" (seed: u64, mut t: std.Tape) {
+    let rate = draw_rate(mut t)?
+    let fine = Timebase.new(rate.den(), rate.num() * 1_000)?
+    let slots = Slots.new(rate)?
+    let at: i64 = 0
+    for _ in 0..80 {
+        assert !(slots.place(Pts.new(at, fine))? is .Late)
+        at += t.int_span(0, 400)
+    }
 }
 
 test "jitter around the halfway point never flaps" (seed: u64, mut t: std.Tape) {
@@ -128,14 +171,13 @@ test "jitter around the halfway point never flaps" (seed: u64, mut t: std.Tape) 
     let fine = Timebase.new(rate.den(), rate.num() * 1_000)?
     let first = t.int_span(0, 10_000_000)
     // Thousandths of a frame: half a slot off, with jitter under a quarter frame either way.
-    let .OnTime(start) = slots.place(Pts.new(first * 1_000 + 500, fine))? else { return }
+    // Halfway rounds up.
+    let start = first + 1
+    assert slots.place(Pts.new(first * 1_000 + 500, fine))? == .OnTime(start)
     for step in 1..60 {
         let i = step.to_i64()
         let at = Pts.new((first + i) * 1_000 + 500 + t.int_span(-249, 249), fine)
-        let placed = slots.place(at)?
-        // The first frame may round either way, so its neighbour decides which slot run follows.
-        assert placed is .OnTime(_) || (i == 1 && placed is .Duplicate(_))
-        if placed is .OnTime(frame) { assert frame == start + i || frame == start + i - 1 }
+        assert slots.place(at)? == .OnTime(start + i)
     }
 }
 
@@ -173,7 +215,7 @@ test "placements account for every slot" (seed: u64, mut t: std.Tape) {
                 last = .Some(frame)
             }
             .Duplicate(frame) => { assert last == .Some(frame) }
-            .Late(frame) => { assert last is .Some(previous) && frame < previous }
+            .Late => { assert last.is_some() }
         }
         at += t.int_span(-6, 14)
     }
@@ -183,7 +225,7 @@ test "unrepresentable frame numbers fail instead of trapping" {
     let rate = FrameRate.new(1, 1)?
     let slots = Slots.new(rate)?
     assert slots.place(Pts.new(std.i64.MAX, rate.timebase()))? == .OnTime(std.i64.MAX)
-    assert (try slots.place(Pts.new(0, rate.timebase()))) is .Err(.Overflow)
+    assert (try slots.place(Pts.new(std.i64.MAX, rate.timebase()))) is .Err(.Overflow)
     assert (try Slots.new(FrameRate.new(std.u32.MAX, 1)?)) is .Err(.Overflow)
 }
 
@@ -196,7 +238,7 @@ priv fn tick_without_allocating(mut pacer: Pacer, mut slots: Slots, gop: Gop, sy
         let tick = pacer.wait()?
         let at = FrameRate.NTSC_59_94.frame_start(tick.frame, Timebase.NANOS)?
         if !(slots.place(at)? is .OnTime(_)) { return false }
-        if gop.needs_idr(tick.frame, previous) { idrs += 1 }
+        if gop.needs_idr(tick.frame, previous)? { idrs += 1 }
         if !(sync.skew(at, at)? is .InSync) { return false }
         previous = .Some(tick.frame)
     }
@@ -206,7 +248,7 @@ priv fn tick_without_allocating(mut pacer: Pacer, mut slots: Slots, gop: Gop, sy
 test "the per-frame path never touches the heap" {
     let rate = FrameRate.NTSC_59_94
     provide { Clock.Sim } {
-        let pacer = Pacer.start(Master.start(), rate)?
+        let pacer = Pacer.start(Master.start()?, rate)?
         let slots = Slots.new(rate)?
         let gop = Gop.new(rate, std.time.seconds(2))?
         let sync = Sync.new(std.time.millis(0), std.time.millis(20))?

@@ -14,6 +14,9 @@ test "the audio delay corrects a known offset" {
     let sync = Sync.new(std.time.millis(35), std.time.millis(0))?
     assert sync.skew(millis(100), millis(65))? is .InSync
     assert sync.shift_audio(millis(65))? == millis(100)
+    let sooner = Sync.new(std.time.millis(-35), std.time.millis(0))?
+    assert sooner.skew(millis(100), millis(135))? is .InSync
+    assert sooner.skew(millis(100), millis(100))? == .AudioEarly(std.time.millis(35))
 }
 
 test "sync compares across the clocks of 48 kHz audio and 90 kHz video" {

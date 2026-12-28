@@ -1,34 +1,34 @@
 namespace bloodstream.clock
 
-/// Where keyframes fall: every `frames` frames from the master's epoch. Encoders sharing a rate and
-/// length cut at the same frames, so their segments line up.
+/// Where keyframes fall: on the first frame at or after every multiple of `length` in studio time.
+/// Feeds of any rates sharing a length therefore cut within a frame of each other however long they
+/// run. At NTSC rates a GOP is now and then one frame shorter to stay on that grid.
 @derive(Copy, Eq, Show)
 pub struct Gop {
-    priv frames: i64
+    priv rate: FrameRate
+    priv length: std.time.Duration
 }
 
-/// `length` is rounded to whole frames, and never below one. Two seconds is 60 frames at both 30 and
-/// 29.97 fps, so NTSC rates line up with each other but run 0.1% longer than integer rates.
 pub fn Gop.new(rate: FrameRate, length: std.time.Duration) -> Gop fails { Error } {
     if length.ns <= 0 { fail Error.EmptyGop }
-    let frames = Pts.new(length.ns, Timebase.NANOS).rescale(rate.timebase(), .Nearest)?.ticks()
-    Gop { frames: std.num.max(frames, 1) }
+    Gop { rate, length }
 }
 
-pub fn Gop.frames(gop: Gop) -> i64 { gop.frames }
-
 /// Which GOP holds `frame`; GOP 0 starts at frame 0.
-pub fn Gop.index_at(gop: Gop, frame: i64) -> i64 { std.i64.div_floor(frame, gop.frames) }
+pub fn Gop.index_at(gop: Gop, frame: i64) -> i64 fails { Error } {
+    // Flooring to a nanosecond first is exact, because the length is whole nanoseconds.
+    let start = Pts.new(frame, gop.rate.timebase()).rescale(Timebase.NANOS, .Down)?
+    std.i64.div_floor(start.ticks(), gop.length.ns)
+}
 
 pub fn Gop.first_frame(gop: Gop, index: i64) -> i64 fails { Error } {
-    index.checked_mul(gop.frames) catch { std.Overflow => fail Error.Overflow }
+    let start = index.checked_mul(gop.length.ns) catch { std.Overflow => fail Error.Overflow }
+    Pts.new(start, Timebase.NANOS).rescale(gop.rate.timebase(), .Up)?.ticks()
 }
 
 /// Whether to force an IDR at `frame`, given the last frame that reached the encoder. True for the
 /// first frame, and still true when the boundary frame itself was dropped.
-pub fn Gop.needs_idr(gop: Gop, frame: i64, last: Option<i64>) -> bool {
-    match last {
-        .Some(previous) => gop.index_at(frame) != gop.index_at(previous)
-        .None => true
-    }
+pub fn Gop.needs_idr(gop: Gop, frame: i64, last: Option<i64>) -> bool fails { Error } {
+    let .Some(previous) = last else { return true }
+    gop.index_at(frame)? != gop.index_at(previous)?
 }

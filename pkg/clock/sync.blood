@@ -22,18 +22,17 @@ pub fn Sync.new(audio_delay: std.time.Duration, tolerance: std.time.Duration) ->
     Sync { audio_delay, tolerance }
 }
 
-/// When audio captured at `at` should play.
+/// When audio captured at `at` should play, in nanoseconds.
 pub fn Sync.shift_audio(sync: Sync, at: Pts) -> Pts fails { Error } {
     at.rescale(Timebase.NANOS, .Nearest)?.add(sync.audio_delay.ns)?
 }
 
-/// Compares one moment's picture and sound, before the audio delay is applied. A skew of exactly the
-/// tolerance is in sync.
+/// Compares the capture times of one moment's picture and sound. This adds the audio delay itself, so
+/// don't pass a timestamp from `shift_audio`. A skew of exactly the tolerance is in sync.
 pub fn Sync.skew(sync: Sync, video: Pts, audio: Pts) -> Sync.Skew fails { Error } {
     let heard = sync.shift_audio(audio)?
     let late = heard.since(video)?
     if late > sync.tolerance { return .AudioLate(late) }
-    let early = video.since(heard)?
-    if early > sync.tolerance { return .AudioEarly(early) }
+    if late.ns < -sync.tolerance.ns { return .AudioEarly(video.since(heard)?) }
     .InSync
 }

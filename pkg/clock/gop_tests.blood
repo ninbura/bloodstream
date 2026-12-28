@@ -1,52 +1,62 @@
 namespace bloodstream.clock
 
-test "two and four seconds are whole frame counts at every studio rate" {
-    let cases: Vec<(FrameRate, i64)> = [
-        (FrameRate.NTSC_23_976, 48),
-        (FrameRate.NTSC_29_97, 60),
-        (FrameRate.NTSC_59_94, 120),
-        (FrameRate.new(30, 1)?, 60),
-        (FrameRate.new(60, 1)?, 120),
-        (FrameRate.new(120, 1)?, 240),
-    ]
-    for (rate, frames) in cases {
-        assert Gop.new(rate, std.time.seconds(2))?.frames() == frames
-        assert Gop.new(rate, std.time.seconds(4))?.frames() == frames * 2
-    }
-}
-
-test "a GOP is at least one frame, and must have a length" {
-    let rate = FrameRate.new(1, 10)?
-    assert Gop.new(rate, std.time.seconds(2))?.frames() == 1
-    assert (try Gop.new(rate, std.time.seconds(0))) is .Err(.EmptyGop)
-    assert (try Gop.new(rate, std.time.seconds(-2))) is .Err(.EmptyGop)
-}
-
-test "boundaries of one rate family fall on the same instant" (seed: u64, mut t: std.Tape) {
-    let index = t.int_span(-1_000_000, 1_000_000)
-    let length = std.time.seconds(if t.bool() { 2 } else { 4 })
-    let families = [
-        [FrameRate.NTSC_23_976, FrameRate.NTSC_29_97, FrameRate.NTSC_59_94],
-        [FrameRate.new(30, 1)?, FrameRate.new(60, 1)?, FrameRate.new(120, 1)?],
-    ]
-    for family in families {
-        let first = Pts.new(Gop.new(family[0], length)?.first_frame(index)?, family[0].timebase())
-        for rate in family {
-            assert Pts.new(Gop.new(rate, length)?.first_frame(index)?, rate.timebase()) == first
+test "integer rates keep a constant GOP" {
+    let cases: Vec<(u32, i64)> = [(30, 60), (60, 120), (120, 240)]
+    for (fps, frames) in cases {
+        let rate = FrameRate.new(fps, 1)?
+        for index in [-3i64, 0, 1, 5_000] {
+            assert Gop.new(rate, std.time.seconds(2))?.first_frame(index)? == index * frames
+            assert Gop.new(rate, std.time.seconds(4))?.first_frame(index)? == index * frames * 2
         }
     }
 }
 
-test "every GOP opens with exactly one IDR, even when its first frame was dropped" (seed: u64, mut t: std.Tape) {
+test "an NTSC GOP is at most one frame short of its nominal count" {
     let gop = Gop.new(FrameRate.NTSC_59_94, std.time.seconds(2))?
-    let frame = t.int_span(-1_000, 1_000)
+    let short: i64 = 0
+    for step in 0..1_000 {
+        let index = step.to_i64()
+        let frames = gop.first_frame(index + 1)? - gop.first_frame(index)?
+        assert frames == 120 || frames == 119
+        short += 120 - frames
+    }
+    // 2_000 s holds 119_880.1 frames, so boundary 1_000 is frame 119_881.
+    assert short == 119
+}
+
+test "a frame starting a fraction of a nanosecond before a boundary stays in the earlier GOP" {
+    // Frame 1 starts at 333_333_333.3 ns.
+    let gop = Gop.new(FrameRate.new(3, 1)?, std.time.nanos(333_333_334))?
+    assert gop.index_at(1)? == 0
+    assert gop.first_frame(1)? == 2
+}
+
+test "a GOP must have a length" {
+    assert (try Gop.new(FrameRate.NTSC_29_97, std.time.seconds(0))) is .Err(.EmptyGop)
+    assert (try Gop.new(FrameRate.NTSC_29_97, std.time.seconds(-2))) is .Err(.EmptyGop)
+}
+
+test "feeds of any two rates cut within a frame of each other" (seed: u64, mut t: std.Tape) {
+    let length = std.time.seconds(if t.bool() { 2 } else { 4 })
+    let index = t.int_span(-1_000_000, 1_000_000)
+    let due = Pts.new(index * length.ns, Timebase.NANOS)
+    for rate in rates()? {
+        let frame = Gop.new(rate, length)?.first_frame(index)?
+        assert Pts.new(frame, rate.timebase()) >= due
+        assert Pts.new(frame - 1, rate.timebase()) < due
+    }
+}
+
+test "every GOP opens with exactly one IDR, even when its first frame was dropped" (seed: u64, mut t: std.Tape) {
+    let gop = Gop.new(draw_rate(mut t)?, std.time.seconds(2))?
+    let frame = t.int_span(-1_000_000, 1_000_000)
     let last: Option<i64> = .None
     let opened: Option<i64> = .None
     for _ in 0..100 {
-        let index = gop.index_at(frame)
+        let index = gop.index_at(frame)?
         assert gop.first_frame(index)? <= frame
         assert frame < gop.first_frame(index + 1)?
-        assert gop.needs_idr(frame, last) == (opened != .Some(index))
+        assert gop.needs_idr(frame, last)? == (opened != .Some(index))
         opened = .Some(index)
         last = .Some(frame)
         frame += t.int_span(1, 90)

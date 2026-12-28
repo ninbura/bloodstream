@@ -14,6 +14,7 @@ pub layer Clock.Live: Clock needs { std.sys.Clock } {
     fn now() -> Pts { host_now() }
 
     fn wait_until(at: Pts) fails { Error } {
+        if host_now() >= at { return }
         let deadline = at.rescale(Timebase.NANOS, .Up)?
         loop {
             let left = deadline.since(host_now())?
@@ -35,11 +36,14 @@ priv fn host_now() -> Pts needs { std.sys.Clock } {
 /// starts, whatever its rate and whenever it joined.
 @derive(Copy, Eq, Show)
 pub struct Master {
+    /// In nanoseconds.
     priv epoch: Pts
 }
 
 /// Studio time zero is now.
-pub fn Master.start() -> Master needs { Clock } { Master { epoch: Clock.now() } }
+pub fn Master.start() -> Master needs { Clock } fails { Error } {
+    Master { epoch: Clock.now().rescale(Timebase.NANOS, .Nearest)? }
+}
 
 pub fn Master.now(master: Master) -> Pts needs { Clock } fails { Error } {
     master.from_host(Clock.now())?
