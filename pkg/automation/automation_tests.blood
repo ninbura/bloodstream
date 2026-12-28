@@ -1,0 +1,76 @@
+namespace bloodstream.automation
+
+@derive(Copy)
+priv struct Studio {
+    priv live: bloodstream.scene.SceneId
+    priv away: bloodstream.scene.SceneId
+    priv camera: bloodstream.feed.FeedId
+    priv screen: bloodstream.feed.FeedId
+}
+
+priv fn studio() -> Studio fails { bloodstream.feed.Error } {
+    let graph = bloodstream.scene.Graph.new()
+    let hub = bloodstream.feed.Hub.new()
+    let format = bloodstream.feed.Format.new(
+        .Nv12,
+        bloodstream.feed.Resolution.new(1_920, 1_080)?,
+        bloodstream.feed.ColorSpace.BT709,
+        bloodstream.clock.FrameRate.NTSC_59_94,
+    )?
+    Studio {
+        live: graph.push_scene("live"),
+        away: graph.push_scene("away"),
+        camera: hub.push_feed(format),
+        screen: hub.push_feed(format),
+    }
+}
+
+test "a trigger fires on its own event and no other" {
+    let s = studio()?
+    let lost = Trigger.On(.FeedLost(s.camera))
+    assert lost.matches(.FeedLost(s.camera))
+    assert !lost.matches(.FeedLost(s.screen))
+    assert !lost.matches(.FeedRestored(s.camera))
+    assert !lost.matches(.SceneEntered(s.live))
+}
+
+test "the any-feed trigger ignores which feed, but not what happened" {
+    let s = studio()?
+    assert Trigger.AnyFeedLost.matches(.FeedLost(s.camera))
+    assert Trigger.AnyFeedLost.matches(.FeedLost(s.screen))
+    assert !Trigger.AnyFeedLost.matches(.FeedRestored(s.camera))
+}
+
+test "matching rules answer in the order they were written" {
+    let s = studio()?
+    let save: Action = .SaveReplay(std.time.seconds(30))
+    let leave: Action = .SwitchScene(s.away)
+    let back: Action = .SwitchScene(s.live)
+    let book = RuleBook.new()
+    book.push_rule(Rule { name: "clip", trigger: .AnyFeedLost, actions: [save, leave], arming: .Armed })
+    book.push_rule(Rule { name: "return", trigger: .On(.FeedRestored(s.camera)), actions: [back], arming: .Armed })
+    book.push_rule(Rule { name: "camera", trigger: .On(.FeedLost(s.camera)), actions: [save], arming: .Armed })
+    assert book.actions_for(.FeedLost(s.camera)) == [save, leave, save]
+    assert book.actions_for(.FeedLost(s.screen)) == [save, leave]
+    assert book.actions_for(.FeedRestored(s.camera)) == [back]
+    assert book.actions_for(.SceneEntered(s.live)).is_empty()
+}
+
+test "a disarmed rule stays quiet until it is armed again" {
+    let s = studio()?
+    let leave: Action = .SwitchScene(s.away)
+    let book = RuleBook.new()
+    let rule = book.push_rule(Rule { name: "leave", trigger: .AnyFeedLost, actions: [leave], arming: .Armed })
+    book.set_arming(rule, .Disarmed)?
+    assert book.actions_for(.FeedLost(s.camera)).is_empty()
+    assert book.rule(rule) is .Some(r) && r.name == "leave"
+    book.set_arming(rule, .Armed)?
+    assert book.actions_for(.FeedLost(s.camera)) == [leave]
+}
+
+test "a rule id from another book is refused" {
+    let book = RuleBook.new()
+    let rule = book.push_rule(Rule { name: "only", trigger: .AnyFeedLost, actions: [], arming: .Armed })
+    let empty = RuleBook.new()
+    assert (try empty.set_arming(rule, .Disarmed)) is .Err(.UnknownRule)
+}

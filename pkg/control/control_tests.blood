@@ -1,0 +1,29 @@
+namespace bloodstream.control
+
+test "an endpoint is always loopback" {
+    assert Endpoint { port: Port(1) }.address() == "127.0.0.1:1"
+    assert Endpoint { port: Port(65_535) }.address() == "127.0.0.1:65535"
+}
+
+test "port zero is refused" {
+    assert Port.check(0) is .None
+    assert Port.check(1) is .Some(_)
+}
+
+test "every method reads back from its wire name" {
+    let methods: Vec<Method> = std.Variants.values()
+    assert methods.len() == 3
+    for method in methods { assert Method.from_name(method.name()) == .Some(method) }
+    assert Method.Status.name() == "engine.status"
+}
+
+test "an unknown or misspelled method is refused" {
+    assert Method.from_name("") is .None
+    assert Method.from_name("status") is .None
+    assert Method.from_name("Engine.Status") is .None
+}
+
+test "status prints one fact per line" {
+    let status = Status { version: "1.2.3", engine: .Running }
+    assert status.format() == "version: 1.2.3\nengine: running\n"
+}

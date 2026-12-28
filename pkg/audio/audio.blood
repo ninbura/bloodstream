@@ -1,0 +1,100 @@
+/// The mixer's track table. Tracks are arena entries, so their number is not capped, and every
+/// output picks any subset of them.
+namespace bloodstream.audio
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The id was not issued by this mixer.
+    UnknownTrack
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct TrackId {
+    priv raw: std.NonMaxU32
+}
+
+pub type ChannelCount = u32 where self >= 1 && self <= 1_024
+
+/// Hertz.
+pub type SampleRate = u32 where self >= 8_000 && self <= 768_000
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    Mono
+    Stereo
+    Surround51
+    Surround71
+    /// Channels with no speaker positions, passed through untouched.
+    Discrete { count: ChannelCount }
+}
+
+pub fn Layout.channels(layout: Layout) -> u32 {
+    match layout {
+        .Mono => 1
+        .Stereo => 2
+        .Surround51 => 6
+        .Surround71 => 8
+        .Discrete(count) => count
+    }
+}
+
+pub struct Track {
+    pub name: str
+    pub layout: Layout
+}
+
+/// Every track runs at the mixer's one sample rate.
+pub struct Mixer {
+    priv rate: SampleRate
+    priv tracks: std.arena.Arena<TrackId, Track>
+}
+
+pub fn Mixer.new(rate: SampleRate) -> Mixer { Mixer { rate, tracks: std.arena.Arena.new() } }
+
+pub fn Mixer.rate(mixer: Mixer) -> SampleRate { mixer.rate }
+
+pub fn Mixer.len(mixer: Mixer) -> u64 { mixer.tracks.len() }
+
+pub fn Mixer.push_track(mut mixer: Mixer, move track: Track) -> TrackId { mixer.tracks.alloc(move track) }
+
+pub fn Mixer.track(mixer: Mixer, track: TrackId) -> Option<view Track> { mixer.tracks.get_view(track) }
+
+/// Total channels of `selection` laid side by side, as an output that keeps tracks separate
+/// carries them.
+pub fn Mixer.channels(mixer: Mixer, selection: Selection) -> u64 fails { Error } {
+    let total: u64 = 0
+    for id in selection.tracks {
+        let .Some(track) = mixer.tracks.get_view(id) else { fail Error.UnknownTrack }
+        total += track.layout.channels().to_u64()
+    }
+    total
+}
+
+/// The tracks one output carries: ascending, without repeats.
+@derive(Eq, Show)
+pub struct Selection {
+    priv tracks: Vec<TrackId>
+}
+
+pub fn Selection.empty() -> Selection { Selection { tracks: [] } }
+
+/// Returns whether `track` was newly added.
+pub fn Selection.insert(mut selection: Selection, track: TrackId) -> bool {
+    if selection.contains(track) { return false }
+    selection.tracks.push(track)
+    selection.tracks.sort()
+    true
+}
+
+/// Returns whether `track` was present.
+pub fn Selection.remove(mut selection: Selection, track: TrackId) -> bool {
+    let before = selection.tracks.len()
+    selection.tracks.retain { id => id != track }
+    selection.tracks.len() < before
+}
+
+pub fn Selection.contains(selection: Selection, track: TrackId) -> bool {
+    (try selection.tracks.binary_search(track)).is_ok()
+}
+
+pub fn Selection.tracks(selection: Selection) -> [TrackId] { selection.tracks.view_of() }

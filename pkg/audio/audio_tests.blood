@@ -1,0 +1,77 @@
+namespace bloodstream.audio
+
+priv fn mixer_with(count: u64) -> (Mixer, Vec<TrackId>) {
+    let mixer = Mixer.new(SampleRate(48_000))
+    let ids: Vec<TrackId> = []
+    for i in 0..count { ids.push(mixer.push_track(Track { name: "track $i", layout: .Stereo })) }
+    (mixer, ids)
+}
+
+test "every layout reports its channel count" {
+    assert Layout.Mono.channels() == 1
+    assert Layout.Stereo.channels() == 2
+    assert Layout.Surround51.channels() == 6
+    assert Layout.Surround71.channels() == 8
+    assert Layout.Discrete(ChannelCount(64)).channels() == 64
+}
+
+test "channel counts and sample rates are bounded" {
+    assert ChannelCount.check(0) is .None
+    assert ChannelCount.check(1_025) is .None
+    assert SampleRate.check(7_999) is .None
+    assert SampleRate.check(768_001) is .None
+    assert SampleRate.check(44_100) is .Some(_)
+}
+
+test "a mixer holds hundreds of tracks and finds each by id" {
+    let (mixer, ids) = mixer_with(300)
+    assert mixer.len() == 300
+    for i in 0..ids.len() {
+        assert mixer.track(ids[i]) is .Some(track) && track.name == "track $i"
+    }
+}
+
+test "a selection adds up mixed layouts" {
+    let mixer = Mixer.new(SampleRate(48_000))
+    let voice = mixer.push_track(Track { name: "voice", layout: .Mono })
+    let game = mixer.push_track(Track { name: "game", layout: .Surround71 })
+    let interface = mixer.push_track(Track { name: "interface", layout: .Discrete(ChannelCount(32)) })
+    let selection = Selection.empty()
+    assert mixer.channels(selection)? == 0
+    selection.insert(voice)
+    selection.insert(interface)
+    assert mixer.channels(selection)? == 33
+    selection.insert(game)
+    assert mixer.channels(selection)? == 41
+}
+
+test "a selection naming another mixer's track is refused" {
+    let (_, ids) = mixer_with(2)
+    let (small, _) = mixer_with(1)
+    let selection = Selection.empty()
+    selection.insert(ids[1])
+    assert small.track(ids[1]) is .None
+    assert (try small.channels(selection)) is .Err(.UnknownTrack)
+}
+
+test "a selection behaves as a set, whatever the edit order" (seed: u64, mut t: std.Tape) {
+    let (_, ids) = mixer_with(12)
+    let selection = Selection.empty()
+    let expected: Vec<bool> = Vec.filled(ids.len(), false)
+    for _ in 0..t.uint_span(1, 60) {
+        let i = t.pick(ids.len())
+        if t.bool() {
+            assert selection.insert(ids[i]) == !expected[i]
+            expected[i] = true
+        } else {
+            assert selection.remove(ids[i]) == expected[i]
+            expected[i] = false
+        }
+    }
+    let members: Vec<TrackId> = []
+    for i in 0..ids.len() {
+        assert selection.contains(ids[i]) == expected[i]
+        if expected[i] { members.push(ids[i]) }
+    }
+    assert selection.tracks() == members.view_of()
+}

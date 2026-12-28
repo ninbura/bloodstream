@@ -1,0 +1,20 @@
+/// Entry point of the desktop studio.
+namespace bloodstream
+
+priv const VERSION_LINE: str = "bloodstream ${bloodstream.control.VERSION}"
+
+@derive(Copy, cli.Command)
+@cli.Command(name: "bloodstream", about: "Live streaming, compositing and recording studio")
+priv struct Cli {}
+
+/// Runs one command line, without the program name, and returns the exit status. Opening the studio
+/// fails until it has a window to open.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let _ = cli.parse_versioned<Cli>("bloodstream", VERSION_LINE, args) catch {
+        usage => return cli.report(move usage)
+    }
+    std.sys.Stdio.eprintln("bloodstream: this build has no desktop window yet; use bloodstream-daemon")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } { run(std.os.args()) }

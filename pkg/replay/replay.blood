@@ -1,0 +1,117 @@
+/// A replay buffer is a run of encoded fMP4 segments, oldest first. This package decides which to
+/// drop and which to save; hosts own the bytes.
+namespace bloodstream.replay
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The segment length is zero or negative.
+    EmptySegment
+    /// The buffer could not hold even one full segment.
+    RetentionTooShort
+    /// The byte budget is zero.
+    NoSpace
+    /// The window ends at or before its start.
+    EmptyWindow
+}
+
+@derive(Copy, Eq, Show)
+pub enum Storage {
+    Ram
+    /// Rolling segment files, for buffers longer than memory allows.
+    Disk
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    priv storage: Storage
+    priv segment: std.time.Duration
+    priv retention: std.time.Duration
+    priv max_bytes: u64
+}
+
+/// `segment` is also the keyframe interval, so every segment decodes on its own.
+pub fn Config.new(
+    storage: Storage,
+    segment: std.time.Duration,
+    retention: std.time.Duration,
+    max_bytes: u64,
+) -> Config fails { Error } {
+    if segment.ns <= 0 { fail Error.EmptySegment }
+    if retention < segment { fail Error.RetentionTooShort }
+    if max_bytes == 0 { fail Error.NoSpace }
+    Config { storage, segment, retention, max_bytes }
+}
+
+pub fn Config.storage(config: Config) -> Storage { config.storage }
+
+pub fn Config.segment(config: Config) -> std.time.Duration { config.segment }
+
+pub fn Config.retention(config: Config) -> std.time.Duration { config.retention }
+
+pub fn Config.max_bytes(config: Config) -> u64 { config.max_bytes }
+
+/// How many of the oldest `segments` to drop. The rest still cover `retention` when there was that
+/// much, and fit `max_bytes`; the newest segment always stays.
+pub fn Config.expired(config: Config, segments: [Segment]) -> u64 fails { bloodstream.clock.Error } {
+    if segments.len() == 0 { return 0 }
+    let newest = segments.len() - 1
+    let keep_from = newest
+    let kept_bytes = segments[newest].bytes
+    while keep_from > 0 {
+        let covered = segments[newest].window.end.since(segments[keep_from].window.start)?
+        if covered >= config.retention { break }
+        let next_bytes = kept_bytes.checked_add(segments[keep_from - 1].bytes) catch {
+            std.Overflow => break
+        }
+        if next_bytes > config.max_bytes { break }
+        kept_bytes = next_bytes
+        keep_from -= 1
+    }
+    keep_from
+}
+
+/// The half-open span `start..end`.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    priv start: bloodstream.clock.Pts
+    priv end: bloodstream.clock.Pts
+}
+
+pub fn Window.new(start: bloodstream.clock.Pts, end: bloodstream.clock.Pts) -> Window fails { Error } {
+    if end <= start { fail Error.EmptyWindow }
+    Window { start, end }
+}
+
+/// The last `length` before `end`, in nanosecond ticks: what "save the last 30 seconds" asks for.
+pub fn Window.ending_at(
+    end: bloodstream.clock.Pts,
+    length: std.time.Duration,
+) -> Window fails { Error, bloodstream.clock.Error } {
+    if length.ns <= 0 { fail Error.EmptyWindow }
+    let stop = end.rescale(bloodstream.clock.Timebase.NANOS, .Nearest)?
+    Window.new(stop.add(-length.ns)?, stop)?
+}
+
+pub fn Window.start(window: Window) -> bloodstream.clock.Pts { window.start }
+
+pub fn Window.end(window: Window) -> bloodstream.clock.Pts { window.end }
+
+pub fn Window.duration(window: Window) -> std.time.Duration fails { bloodstream.clock.Error } {
+    window.end.since(window.start)?
+}
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub window: Window
+    pub bytes: u64
+}
+
+/// The shortest run of `segments` holding everything `window` asks for that is still buffered;
+/// empty when none of it is. `segments` must be in time order without overlaps.
+pub fn Window.covering(window: Window, segments: [Segment]) -> [Segment] from { segments } {
+    let from: u64 = 0
+    while from < segments.len() && segments[from].window.end <= window.start { from += 1 }
+    let to = from
+    while to < segments.len() && segments[to].window.start < window.end { to += 1 }
+    segments[from..to]
+}

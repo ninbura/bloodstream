@@ -1,0 +1,86 @@
+/// Feeds, and the consumers that read them before any compositing happens.
+namespace bloodstream.feed
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A resolution edge is zero.
+    EmptyFrame
+    /// A resolution edge exceeds `MAX_EDGE`.
+    EdgeTooLong
+    /// The resolution cuts through a subsampled chroma block.
+    SplitChroma
+    /// RGB pixels with a YUV matrix, or the reverse.
+    MatrixMismatch
+    /// The id was not issued by this hub.
+    UnknownFeed
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct FeedId {
+    priv raw: std.NonMaxU32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Consumer { Compositor, Encoder, Replay, VirtualCamera }
+
+/// Frames a consumer may hold before `OnFull` applies.
+pub type Depth = u32 where self >= 1 && self <= 64
+
+@derive(Copy, Eq, Show)
+pub enum OnFull {
+    /// Keep the consumer current: evict the oldest waiting frame.
+    DropOldest
+    /// Keep what is queued: refuse the arriving frame.
+    DropNewest
+}
+
+@derive(Copy, Eq, Show)
+pub enum Admission { Accept, EvictOldest, Refuse }
+
+/// One consumer's bounded queue. A full queue drops frames; it never makes the feed wait.
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    pub depth: Depth
+    pub on_full: OnFull
+}
+
+/// What to do with a frame arriving while `waiting` frames are queued.
+pub fn Queue.admit(queue: Queue, waiting: u32) -> Admission {
+    if waiting < queue.depth { return .Accept }
+    match queue.on_full {
+        .DropOldest => .EvictOldest
+        .DropNewest => .Refuse
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Subscription {
+    pub feed: FeedId
+    pub consumer: Consumer
+    pub queue: Queue
+}
+
+/// Every live feed and who reads it. One feed may have any number of consumers, including several
+/// of the same kind.
+pub struct Hub {
+    priv formats: std.arena.Arena<FeedId, Format>
+    priv subscriptions: Vec<Subscription>
+}
+
+pub fn Hub.new() -> Hub {
+    Hub { formats: std.arena.Arena.new(), subscriptions: [] }
+}
+
+pub fn Hub.push_feed(mut hub: Hub, format: Format) -> FeedId { hub.formats.alloc(format) }
+
+pub fn Hub.format(hub: Hub, feed: FeedId) -> Option<Format> { hub.formats.get(feed) }
+
+pub fn Hub.subscribe(mut hub: Hub, subscription: Subscription) fails { Error } {
+    if !hub.formats.contains(subscription.feed) { fail Error.UnknownFeed }
+    hub.subscriptions.push(subscription)
+}
+
+/// The feed's subscriptions, oldest first.
+pub fn Hub.subscriptions(hub: Hub, feed: FeedId) -> Vec<Subscription> {
+    [s for s in hub.subscriptions if s.feed == feed]
+}

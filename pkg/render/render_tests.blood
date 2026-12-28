@@ -1,0 +1,94 @@
+namespace bloodstream.render
+
+priv fn target(width: u32, height: u32) -> Target
+    fails { bloodstream.feed.Error, bloodstream.clock.Error } {
+    let resolution = bloodstream.feed.Resolution.new(width, height)?
+    let rate = bloodstream.clock.FrameRate.new(60, 1)?
+    let format = bloodstream.feed.Format.new(.Nv12, resolution, bloodstream.feed.ColorSpace.BT709, rate)?
+    Target { format, scaler: .Lanczos3 }
+}
+
+priv fn nest(
+    mut graph: bloodstream.scene.Graph,
+    outer: bloodstream.scene.SceneId,
+    inner: bloodstream.scene.SceneId,
+) -> bloodstream.scene.ItemId fails { bloodstream.scene.Error } {
+    let source = graph.push_source(bloodstream.scene.Source { name: "nested", kind: .Nested(inner) })?
+    graph.push_item(outer, source)?
+}
+
+test "only a target that differs from the canvas is scaled" {
+    let canvas = bloodstream.feed.Resolution.new(3_840, 2_160)?
+    assert target(3_840, 2_160)?.scaler_from(canvas) is .None
+    assert target(2_560, 1_440)?.scaler_from(canvas) == .Some(.Lanczos3)
+}
+
+test "a plan refuses missing targets and unknown scenes" {
+    let canvas = bloodstream.feed.Resolution.new(1_920, 1_080)?
+    let large = bloodstream.scene.Graph.new()
+    let _ = large.push_scene("one")
+    let stranger = large.push_scene("two")
+    let graph = bloodstream.scene.Graph.new()
+    let scene = graph.push_scene("only")
+    assert (try Plan.new(graph, scene, canvas, [])) is .Err(.NoTargets)
+    assert (try Plan.new(graph, stranger, canvas, [target(1_920, 1_080)?])) is .Err(.UnknownScene)
+}
+
+test "hidden items are not drawn and hidden scenes get no pass" {
+    let graph = bloodstream.scene.Graph.new()
+    let program = graph.push_scene("program")
+    let shown = graph.push_scene("shown")
+    let hidden = graph.push_scene("hidden")
+    let first = nest(mut graph, program, shown)?
+    let second = nest(mut graph, program, hidden)?
+    graph.set_visibility(second, .Hidden)?
+    let size = target(1_920, 1_080)?
+    let plan = Plan.new(graph, program, size.format.resolution(), [size])?
+    assert plan.passes().len() == 2
+    assert plan.passes()[0].scene == shown
+    assert plan.passes()[1] == Pass { scene: program, draws: [first] }
+    assert plan.targets() == [size]
+    assert plan.canvas() == size.format.resolution()
+}
+
+test "a scene nested along two paths is drawn once, before both users" {
+    let graph = bloodstream.scene.Graph.new()
+    let program = graph.push_scene("program")
+    let left = graph.push_scene("left")
+    let right = graph.push_scene("right")
+    let shared = graph.push_scene("shared")
+    nest(mut graph, program, left)?
+    nest(mut graph, program, right)?
+    nest(mut graph, left, shared)?
+    nest(mut graph, right, shared)?
+    let size = target(1_920, 1_080)?
+    let plan = Plan.new(graph, program, size.format.resolution(), [size])?
+    let order = [pass.scene for pass in plan.passes()]
+    assert order == [shared, left, right, program]
+}
+
+test "every nested scene is drawn exactly once, before any scene that shows it" (seed: u64, mut t: std.Tape) {
+    let graph = bloodstream.scene.Graph.new()
+    let scenes: Vec<bloodstream.scene.SceneId> = []
+    for i in 0..7 { scenes.push(graph.push_scene("scene $i")) }
+    for _ in 0..t.uint_span(0, 25) {
+        let outer = scenes[t.pick(scenes.len())]
+        let inner = scenes[t.pick(scenes.len())]
+        // A refused cycle just leaves the graph as it was.
+        if (try nest(mut graph, outer, inner)) is .Ok(item) && t.pick(4) == 0 {
+            graph.set_visibility(item, .Hidden)?
+        }
+    }
+    let size = target(1_920, 1_080)?
+    let plan = Plan.new(graph, scenes[0], size.format.resolution(), [size])?
+    let drawn: Vec<bloodstream.scene.SceneId> = []
+    for pass in plan.passes() {
+        assert !drawn.contains(pass.scene)
+        for item in pass.draws {
+            assert graph.item(item) is .Some(found) && found.visibility is .Shown
+            if graph.nested_scene(item) is .Some(inner) { assert drawn.contains(inner) }
+        }
+        drawn.push(pass.scene)
+    }
+    assert drawn[drawn.len() - 1] == scenes[0]
+}

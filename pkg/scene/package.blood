@@ -1,0 +1,6 @@
+/// `bloodstream.scene`: the scene graph, held in flat arenas behind typed ids.
+Package {
+    name: "bloodstream.scene"
+    caps: []
+    deps: [Dep { name: "bloodstream.feed" }]
+}

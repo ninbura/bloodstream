@@ -1,0 +1,39 @@
+/// Command line of the headless daemon.
+namespace bloodstream_daemon
+
+priv const VERSION_LINE: str = "bloodstream-daemon ${bloodstream.control.VERSION}"
+
+@derive(Copy, cli.Command)
+@cli.Command(name: "bloodstream-daemon", about: "Headless Bloodstream engine")
+priv enum Cli {
+    @cli.Command(help: "Print the version and engine state")
+    Status
+}
+
+/// Runs one command line, without the program name, and returns the exit status: 0 on success, 1
+/// when the output cannot be written and 2 for a command line it does not understand.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let command = cli.parse_versioned<Cli>("bloodstream-daemon", VERSION_LINE, args) catch {
+        usage => return cli.report(move usage)
+    }
+    match command {
+        .Status => print_status()
+    }
+}
+
+/// This build has no engine to start, so the answer is always `Stopped`.
+priv fn print_status() -> u8 needs { std.sys.Stdio } {
+    let status = bloodstream.control.Status { version: bloodstream.control.VERSION, engine: .Stopped }
+    try {
+        // A reader that hangs up early has what it wanted.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(status.format())?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodstream-daemon: cannot write status: $kind")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } { run(std.os.args()) }

@@ -1,0 +1,7 @@
+/// `bloodstream.render`: turns a scene graph into an ordered compositor plan and its scaled targets.
+Package {
+    name: "bloodstream.render"
+    caps: []
+    deps: [Dep { name: "bloodstream.feed" }, Dep { name: "bloodstream.scene" }]
+    test_deps: [Dep { name: "bloodstream.clock" }]
+}

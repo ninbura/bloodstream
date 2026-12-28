@@ -1,0 +1,46 @@
+/// How hard the engine competes with other programs on the same machine.
+namespace bloodstream.config
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Urgency {
+    /// Scheduled like any other program.
+    Normal
+    /// Ahead of ordinary programs.
+    Elevated
+    /// Deadline scheduling, where the host grants it.
+    RealTime
+}
+
+/// Whether the host may nap the process or coalesce its timers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PowerSaving { Allowed, Prevented }
+
+/// What each subsystem asks of the host scheduler.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Priorities {
+    pub compositor: Urgency
+    pub encoder: Urgency
+    pub audio: Urgency
+    pub power_saving: PowerSaving
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PriorityProfile {
+    /// Shares the machine: only audio and encoding outrank other programs.
+    Balanced
+    /// The machine does nothing but stream.
+    DedicatedRig
+    Custom { priorities: Priorities }
+}
+
+pub fn PriorityProfile.priorities(profile: PriorityProfile) -> Priorities {
+    match profile {
+        .Balanced => Priorities {
+            compositor: .Normal, encoder: .RealTime, audio: .RealTime, power_saving: .Allowed,
+        }
+        .DedicatedRig => Priorities {
+            compositor: .Elevated, encoder: .RealTime, audio: .RealTime, power_saving: .Prevented,
+        }
+        .Custom(priorities) => priorities
+    }
+}
