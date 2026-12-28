@@ -38,6 +38,12 @@ test "pixels and matrix must agree on RGB" {
     assert (try Format.new(.Nv12, size, ColorSpace.SRGB, rate)) is .Err(.MatrixMismatch)
 }
 
+test "admitting never overflows, whatever the counts" {
+    let queue = Queue { depth: Depth(1), on_full: .DropOldest }
+    assert queue.admit(std.u32.MAX, std.u32.MAX) is .EvictOldest
+    assert queue.admit(0, std.u32.MAX) is .Refuse
+}
+
 test "queue depth is bounded on both ends" {
     assert Depth.check(0) is .None
     assert Depth.check(1) is .Some(_)

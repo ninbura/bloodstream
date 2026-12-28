@@ -24,7 +24,7 @@ priv fn read(mut hub: Hub, id: Subscription.Id, mut released: Vec<Surface>) -> O
     match move hub.take(id)? {
         .Some(lease) => {
             let number = lease.frame().stamp.number
-            hub.release(move lease, mut released)
+            if hub.release(move lease) is .Some(surface) { released.push(surface) }
             .Some(number)
         }
         .None => .None
@@ -42,8 +42,8 @@ test "each feed keeps its own format and subscriptions, oldest first" {
     let replay = hub.subscribe(Subscription { feed: camera, consumer: .Replay, queue: drop_newest(3) })?
     assert hub.format(camera) == .Some(hd)
     assert hub.format(screen) == .Some(screen_format)
-    assert hub.subscriptions(camera) == [encoder, replay]
-    assert hub.subscriptions(screen) == [compositor]
+    assert hub.subscriptions(camera)? == [encoder, replay]
+    assert hub.subscriptions(screen)? == [compositor]
     assert hub.subscription(replay) is .Some(s) && s.consumer is .Replay
 }
 
@@ -57,8 +57,8 @@ test "a lease carries the frame as it was published" {
     let .Some(lease) = move hub.take(id)? else { assert false; return }
     assert lease.frame() == Frame { surface: .DmaBuf(7), format: hd, stamp: stamp(42) }
     assert released.is_empty()
-    hub.release(move lease, mut released)
-    assert released == [Surface.DmaBuf(7)]
+    assert lease.feed() == feed
+    assert hub.release(move lease) == .Some(Surface.DmaBuf(7))
 }
 
 test "a frame nobody reads comes straight back" {
@@ -114,9 +114,8 @@ test "leased frames count toward the depth, so nobody can drain the producer's p
     assert released == [slab(2), slab(4)]
     let expected = Subscription.Stats { leased: 2, high_water: 2, taken: 2, evicted: 1, refused: 1 }
     assert hub.stats(id) == .Some(expected)
-    hub.release(move first, mut released)
-    hub.release(move third, mut released)
-    assert released == [slab(2), slab(4), slab(1), slab(3)]
+    assert hub.release(move first) == .Some(slab(1))
+    assert hub.release(move third) == .Some(slab(3))
 }
 
 test "a lease outlives its subscription and its feed" {
@@ -129,8 +128,8 @@ test "a lease outlives its subscription and its feed" {
     let .Some(lease) = move hub.take(id)? else { assert false; return }
     hub.remove_feed(feed, mut released) catch { _ => assert false }
     assert released == [slab(2)]
-    hub.release(move lease, mut released)
-    assert released == [slab(2), slab(1)]
+    assert lease.feed() == feed
+    assert hub.release(move lease) == .Some(slab(1))
 }
 
 test "unsubscribing answers the final counts" {
@@ -142,7 +141,7 @@ test "unsubscribing answers the final counts" {
     let _ = read(mut hub, id, mut released)?
     let expected = Subscription.Stats { waiting: 1, high_water: 2, taken: 1, refused: 2 }
     assert hub.unsubscribe(id, mut released)? == expected
-    assert hub.subscriptions(feed).is_empty()
+    assert hub.subscriptions(feed)?.is_empty()
 }
 
 test "ids of ended feeds and subscriptions never name their successors" {
@@ -158,6 +157,7 @@ test "ids of ended feeds and subscriptions never name their successors" {
     assert old != current
     assert hub.format(old_feed) is .None
     assert hub.subscription(old) is .None
+    assert (try hub.subscriptions(old_feed)) is .Err(.UnknownFeed)
     assert hub.stats(old) is .None
     assert (try hub.publish(old_feed, slab(1), stamp(1), mut released)) is .Err(.UnknownFeed)
     assert (try hub.remove_feed(old_feed, mut released)) is .Err(.UnknownFeed)
@@ -168,17 +168,76 @@ test "ids of ended feeds and subscriptions never name their successors" {
     assert released.is_empty()
 }
 
+test "the high-water mark counts leased frames" {
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(3) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    let .Some(lease) = move hub.take(id)? else { assert false; return }
+    publish(mut hub, feed, 2, mut released)
+    assert hub.stats(id) == .Some(Subscription.Stats { waiting: 1, leased: 1, high_water: 2, taken: 1 })
+    let _ = hub.release(move lease)
+}
+
+priv fn assert_portable<T: ?Discard + std.Portable>() {}
+
+test "a hub behind a mutex hands out leases that can be parked until an encoder calls back" {
+    assert_portable<Hub>()
+    assert_portable<Lease>()
+    let hub = Hub.new()
+    let feed = hub.push_feed(sample_format()?)
+    let id = hub.subscribe(Subscription { feed, consumer: .Encoder, queue: drop_newest(1) })?
+    let released: Vec<Surface> = []
+    publish(mut hub, feed, 1, mut released)
+    let shared = Shared.new_mutex(move hub)
+    let in_flight: std.SlotMap<Lease> = std.SlotMap.new()
+    let ticket: Option<std.SlotMap.Key<Lease>> = .None
+    match move (shared.with_mutex { mut hub => hub.take(id) catch { _ => { assert false; .None } } }) {
+        .Some(lease) => { ticket = .Some(in_flight.insert(move lease)) }
+        .None => {}
+    }
+    let returned: Option<Surface> = .None
+    if ticket is .Some(key) {
+        match move in_flight.remove(key) {
+            .Some(lease) => { returned = shared.with_mutex { mut hub => hub.release(move lease) } }
+            .None => {}
+        }
+    }
+    for lease in move in_flight.into_values() { let _ = shared.with_mutex { mut hub => hub.release(move lease) } }
+    shared.release_mutex()
+    assert returned == .Some(slab(1))
+}
+
+/// A lease in parts. Only a `linear` owner can hold one whole, and test fixtures are not `linear`.
+priv struct ParkedLease {
+    priv feed: Id
+    priv subscription: Subscription.Id
+    priv slot: u64
+    priv frame: Frame
+}
+
+priv fn park(move lease: Lease) -> ParkedLease {
+    let Lease { feed, subscription, slot, frame } = move lease
+    ParkedLease { feed, subscription, slot, frame }
+}
+
+priv fn unpark(move parked: ParkedLease) -> Lease {
+    Lease { feed: parked.feed, subscription: parked.subscription, slot: parked.slot, frame: parked.frame }
+}
+
 /// What one consumer should see, kept the slow and obvious way.
 priv struct Oracle {
     priv id: Subscription.Id
     priv queue: Queue
     priv waiting: Vec<u64>
+    priv leases: Vec<ParkedLease>
     priv stats: Subscription.Stats
 }
 
 priv fn Oracle.offer(mut oracle: Oracle, token: u64) {
-    if oracle.waiting.len() == oracle.queue.depth.to_u64() {
-        if oracle.queue.on_full is .DropNewest {
+    if oracle.waiting.len() + oracle.leases.len() == oracle.queue.depth.to_u64() {
+        if oracle.queue.on_full is .DropNewest || oracle.waiting.is_empty() {
             oracle.stats.refused += 1
             return
         }
@@ -186,7 +245,8 @@ priv fn Oracle.offer(mut oracle: Oracle, token: u64) {
         oracle.stats.evicted += 1
     }
     oracle.waiting.push(token)
-    oracle.stats.high_water = std.num.max(oracle.stats.high_water, oracle.waiting.len().to_u32())
+    let kept = (oracle.waiting.len() + oracle.leases.len()).to_u32()
+    oracle.stats.high_water = std.num.max(oracle.stats.high_water, kept)
 }
 
 test "many consumers of any depth each see exactly what their own queue promises" (seed: u64, mut t: std.Tape) {
@@ -196,41 +256,72 @@ test "many consumers of any depth each see exactly what their own queue promises
     let consumers: Vec<Vec<Oracle>> = [[], []]
     for i in 0..feeds.len() {
         for _ in 0..t.pick(5) {
-            let depth = Depth(t.uint_span(1, 64).to_u32())
+            let depth = Depth(t.uint_span(1, if t.bool() { 4 } else { 64 }).to_u32())
             let queue = if t.bool() { drop_oldest(depth) } else { drop_newest(depth) }
             let id = hub.subscribe(Subscription { feed: feeds[i], consumer: .Replay, queue })?
-            consumers[i].push(Oracle { id, queue, waiting: [], stats: Subscription.Stats {} })
+            consumers[i].push(Oracle { id, queue, waiting: [], leases: [], stats: Subscription.Stats {} })
         }
     }
     let published: u64 = 0
     let released: Vec<Surface> = []
+    // Indexed by token.
+    let returned: Vec<bool> = []
     for _ in 0..t.uint_span(1, 300) {
         let i = t.pick(2)
-        if t.pick(3) > 0 || consumers[i].is_empty() {
+        let action = t.pick(4)
+        if action < 2 || consumers[i].is_empty() {
             hub.publish(feeds[i], slab(published), stamp(published.to_i64()), mut released)?
+            returned.push(false)
             for oracle in mut consumers[i] { oracle.offer(published) }
             published += 1
         } else {
             let at = t.pick(consumers[i].len())
-            let expected: Option<i64> = .None
-            if !consumers[i][at].waiting.is_empty() {
-                expected = .Some(consumers[i][at].waiting[0].to_i64())
-                consumers[i][at].waiting = consumers[i][at].waiting.slice(1, consumers[i][at].waiting.len())
-                consumers[i][at].stats.taken += 1
+            if action == 2 {
+                match move hub.take(consumers[i][at].id)? {
+                    .Some(lease) => {
+                        let parked = park(move lease)
+                        assert parked.feed == feeds[i]
+                        assert consumers[i][at].waiting[0] == token_of(parked.frame.surface)
+                        consumers[i][at].waiting = consumers[i][at].waiting.slice(1, consumers[i][at].waiting.len())
+                        consumers[i][at].leases.push(move parked)
+                        consumers[i][at].stats.taken += 1
+                    }
+                    .None => { assert consumers[i][at].waiting.is_empty() }
+                }
+            } else if !consumers[i][at].leases.is_empty() {
+                let parked = consumers[i][at].leases.swap_remove(t.pick(consumers[i][at].leases.len()))?
+                if hub.release(move unpark(move parked)) is .Some(surface) { released.push(surface) }
             }
-            assert read(mut hub, consumers[i][at].id, mut released)? == expected
         }
+        for surface in released {
+            assert !returned[token_of(surface)]
+            returned[token_of(surface)] = true
+        }
+        released.clear()
         for row in consumers {
             for oracle in row {
-                let stats = Subscription.Stats { waiting: oracle.waiting.len().to_u32(), ..oracle.stats }
-                assert hub.stats(oracle.id) == .Some(stats)
+                for token in oracle.waiting { assert !returned[token] }
+                for lease in oracle.leases { assert !returned[token_of(lease.frame.surface)] }
+                let waiting = oracle.waiting.len().to_u32()
+                let leased = oracle.leases.len().to_u32()
+                assert hub.stats(oracle.id) == .Some(Subscription.Stats { waiting, leased, ..oracle.stats })
             }
         }
     }
     for feed in feeds { hub.remove_feed(feed, mut released)? }
-    let tokens = [token_of(surface) for surface in released]
-    tokens.sort()
-    assert tokens == [token for token in 0..published]
+    for row in move consumers {
+        for oracle in move row {
+            for parked in move oracle.leases {
+                if hub.release(move unpark(move parked)) is .Some(surface) { released.push(surface) }
+            }
+        }
+    }
+    for surface in released {
+        assert !returned[token_of(surface)]
+        returned[token_of(surface)] = true
+    }
+    for back in returned { assert back }
+    assert hub.slots.is_empty()
 }
 
 priv fn token_of(surface: Surface) -> u64 {

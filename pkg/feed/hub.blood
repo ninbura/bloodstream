@@ -70,7 +70,7 @@ pub fn Hub.push_feed(mut hub: Hub, format: Format) -> Id {
 pub fn Hub.remove_feed(mut hub: Hub, feed: Id, mut released: Vec<Surface>) fails { Error } {
     let .Some(key) = std.SlotMap.Key.from_raw<Hub.Feed>(feed.raw) else { fail Error.UnknownFeed }
     let .Some(removed) = hub.feeds.remove(key) else { fail Error.UnknownFeed }
-    for id in removed.subscriptions { let _ = hub.end(id, mut released)? }
+    for id in removed.subscriptions { let _ = hub.end(id, mut released) }
 }
 
 pub fn Hub.format(hub: Hub, feed: Id) -> Option<Format> {
@@ -100,24 +100,28 @@ pub fn Hub.unsubscribe(
         let feeds = hub.feeds.values_mut()
         feeds[at].subscriptions.retain { other => other != id }
     }
-    hub.end(id, mut released)?
+    let .Some(stats) = hub.end(id, mut released) else { fail Error.UnknownSubscription }
+    stats
 }
 
+/// The final counts, or `None` when the subscription had already ended.
 priv fn Hub.end(
     mut hub: Hub,
     id: Subscription.Id,
     mut released: Vec<Surface>,
-) -> Subscription.Stats fails { Error } {
-    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Reader>(id.raw) else { fail Error.UnknownSubscription }
-    let .Some(reader) = hub.readers.remove(key) else { fail Error.UnknownSubscription }
+) -> Option<Subscription.Stats> {
+    let reader = hub.readers.remove(std.SlotMap.Key.from_raw<Hub.Reader>(id.raw)?)?
     let stats = reader.stats()
-    while reader.waiting.pop_front() is .Some(slot) { hub.drop_reference(slot, mut released) }
-    stats
+    while reader.waiting.pop_front() is .Some(slot) {
+        if hub.drop_reference(slot) is .Some(surface) { released.push(surface) }
+    }
+    .Some(stats)
 }
 
 /// The feed's subscriptions, oldest first.
-pub fn Hub.subscriptions(hub: Hub, feed: Id) -> Vec<Subscription.Id> {
-    if feed_index(hub, feed) is .Some(at) { hub.feeds.values_view()[at].subscriptions.clone() } else { [] }
+pub fn Hub.subscriptions(hub: Hub, feed: Id) -> [Subscription.Id] fails { Error } {
+    let .Some(at) = feed_index(hub, feed) else { fail Error.UnknownFeed }
+    hub.feeds.values_view()[at].subscriptions.view_of()
 }
 
 pub fn Hub.subscription(hub: Hub, id: Subscription.Id) -> Option<Subscription> {
@@ -152,9 +156,10 @@ pub fn Hub.publish(
             let slots = hub.slots.values_mut()
             slots[held].references += 1
         }
-        if evicted is .Some(oldest) { hub.drop_reference(oldest, mut released) }
+        let .Some(oldest) = evicted else { continue }
+        if hub.drop_reference(oldest) is .Some(freed) { released.push(freed) }
     }
-    hub.drop_reference(slot, mut released)
+    if hub.drop_reference(slot) is .Some(freed) { released.push(freed) }
 }
 
 /// Queues or refuses an arriving frame: whether it was kept, and the frame evicted to make room.
@@ -188,28 +193,30 @@ pub fn Hub.take(mut hub: Hub, id: Subscription.Id) -> Option<Lease> fails { Erro
     let .Some(slot) = readers[at].waiting.pop_front() else { return .None }
     readers[at].stats.leased += 1
     readers[at].stats.taken += 1
+    let feed = readers[at].subscription.feed
     // The queue's reference becomes the lease's.
     let frame = hub.slots.values_view()[slot_index(hub, slot)].frame
-    .Some(Lease { subscription: id, slot, frame })
+    .Some(Lease { feed, subscription: id, slot, frame })
 }
 
-/// Ends a lease, appending its surface to `released` when nobody else needs the frame.
-pub fn Hub.release(mut hub: Hub, move lease: Lease, mut released: Vec<Surface>) {
-    let Lease { subscription, slot, frame: _ } = move lease
+/// Ends a lease. Answers the surface when nobody else needs the frame.
+pub fn Hub.release(mut hub: Hub, move lease: Lease) -> Option<Surface> {
+    let Lease { subscription, slot, frame: _, feed: _ } = move lease
     if reader_index(hub, subscription) is .Some(at) {
         let readers = hub.readers.values_mut()
         readers[at].stats.leased -= 1
     }
-    hub.drop_reference(slot, mut released)
+    hub.drop_reference(slot)
 }
 
-priv fn Hub.drop_reference(mut hub: Hub, slot: u64, mut released: Vec<Surface>) {
+/// Answers the frame's surface when that was the last reference.
+priv fn Hub.drop_reference(mut hub: Hub, slot: u64) -> Option<Surface> {
     let at = slot_index(hub, slot)
     let slots = hub.slots.values_mut()
     slots[at].references -= 1
-    if slots[at].references > 0 { return }
-    let .Some(key) = std.SlotMap.Key.from_raw<Hub.Slot>(slot) else { return }
-    if hub.slots.remove(key) is .Some(freed) { released.push(freed.frame.surface) }
+    if slots[at].references > 0 { return .None }
+    let freed = hub.slots.remove(std.SlotMap.Key.from_raw<Hub.Slot>(slot)?)?
+    .Some(freed.frame.surface)
 }
 
 /// Traps for a slot without references: every key the hub keeps or leases out holds one.

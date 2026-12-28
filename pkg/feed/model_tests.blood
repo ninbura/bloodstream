@@ -155,8 +155,7 @@ impl verify.Named<ModelAct> for HubModel {
     fn action_name(_m: Self, a: ModelAct) -> str { "$a" }
 }
 
-/// The real hub behind a pool of `POOL` surfaces. Leases are kept in parts, since only a `linear`
-/// owner could hold them whole.
+/// The real hub behind a pool of `POOL` surfaces.
 priv struct HubSut {
     priv hub: Hub
     priv feed: Option<Id>
@@ -168,9 +167,7 @@ priv struct HubSut {
 priv struct HubSut.Held {
     /// `None` once the subscription ended.
     priv reader: Option<u64>
-    priv subscription: Subscription.Id
-    priv slot: u64
-    priv frame: Frame
+    priv lease: ParkedLease
 }
 
 priv fn HubSut.new() -> HubSut {
@@ -186,9 +183,9 @@ priv fn HubSut.orphan(mut sut: HubSut, reader: u64) {
 
 priv fn HubSut.release(mut sut: HubSut, reader: Option<u64>, surface: u8, mut released: Vec<Surface>) -> bool {
     for i in 0..sut.leases.len() {
-        if sut.leases[i].reader != reader || surface_number(sut.leases[i].frame.surface) != surface { continue }
+        if sut.leases[i].reader != reader || surface_number(sut.leases[i].lease.frame.surface) != surface { continue }
         let held = sut.leases.swap_remove(i) catch { NotFound {} => return false }
-        sut.hub.release(move Lease { subscription: held.subscription, slot: held.slot, frame: held.frame }, mut released)
+        if sut.hub.release(move unpark(move held.lease)) is .Some(freed) { released.push(freed) }
         return true
     }
     false
@@ -212,7 +209,8 @@ priv fn HubSut.act(mut sut: HubSut, act: ModelAct, mut released: Vec<Surface>) -
         }
         .Unsubscribe(reader) => {
             let .Some(id) = sut.ids[reader] else { return false }
-            let _ = sut.hub.unsubscribe(id, mut released)?
+            let live = sut.hub.stats(id)
+            if live != .Some(sut.hub.unsubscribe(id, mut released)?) { return false }
             sut.orphan(reader)
         }
         .Publish => {
@@ -225,8 +223,7 @@ priv fn HubSut.act(mut sut: HubSut, act: ModelAct, mut released: Vec<Surface>) -
             let .Some(id) = sut.ids[reader] else { return false }
             match move sut.hub.take(id)? {
                 .Some(lease) => {
-                    let Lease { subscription, slot, frame } = move lease
-                    sut.leases.push(HubSut.Held { reader: .Some(reader), subscription, slot, frame })
+                    sut.leases.push(HubSut.Held { reader: .Some(reader), lease: park(move lease) })
                 }
                 .None => {}
             }
@@ -249,6 +246,10 @@ impl verify.Sut<ModelState, ModelAct> for HubSut {
     }
 
     fn observe(sut: Self) -> ModelState {
+        // What the model cannot see: the hub keeps nothing it no longer needs.
+        assert sut.hub.slots.len() + sut.free.len() == POOL.to_u64()
+        assert sut.hub.feeds.len() == (if sut.feed.is_some() { 1 } else { 0 })
+        assert sut.hub.readers.len() == [id for id in sut.ids if id.is_some()].len()
         let state = ModelState { feed: sut.feed.is_some(), readers: [], orphans: [], free: sut.free.clone() }
         for reader in 0..2 {
             let .Some(id) = sut.ids[reader] else {
@@ -259,7 +260,11 @@ impl verify.Sut<ModelState, ModelAct> for HubSut {
                 state.readers.push(.None)
                 continue
             }
-            state.readers.push(.Some(ModelReader { waiting, leased: held_by(sut, .Some(reader)) }))
+            let leased = held_by(sut, .Some(reader))
+            let .Some(stats) = sut.hub.stats(id) else { assert false; return state }
+            assert stats.waiting.to_u64() == waiting.len()
+            assert stats.leased.to_u64() == leased.len()
+            state.readers.push(.Some(ModelReader { waiting, leased }))
         }
         state.orphans = held_by(sut, .None)
         state
@@ -278,7 +283,7 @@ priv fn waiting_in(hub: Hub, id: Subscription.Id) -> Option<Vec<u8>> {
 }
 
 priv fn held_by(sut: HubSut, reader: Option<u64>) -> Vec<u8> {
-    let numbers = [surface_number(held.frame.surface) for held in sut.leases if held.reader == reader]
+    let numbers = [surface_number(held.lease.frame.surface) for held in sut.leases if held.reader == reader]
     numbers.sort()
     numbers
 }

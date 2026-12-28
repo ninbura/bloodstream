@@ -28,7 +28,7 @@ pub struct Queue {
 
 /// What to do with a frame arriving while `waiting` frames are queued and `leased` are in use.
 pub fn Queue.admit(queue: Queue, waiting: u32, leased: u32) -> Admission {
-    if waiting + leased < queue.depth { return .Accept }
+    if waiting.to_u64() + leased.to_u64() < queue.depth.to_u64() { return .Accept }
     if queue.on_full is .DropOldest && waiting > 0 { .EvictOldest } else { .Refuse }
 }
 
