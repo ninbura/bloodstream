@@ -8,6 +8,10 @@ pub enum Error {
     ZeroTerm
     /// The exact result does not fit the tick type.
     Overflow
+    /// A GOP length is zero or negative.
+    EmptyGop
+    /// A sync tolerance is negative.
+    NegativeTolerance
 }
 
 /// Which neighbouring tick an inexact conversion lands on.
