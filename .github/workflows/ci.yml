@@ -1,0 +1,85 @@
+name: ci
+
+# The finish gate from AGENTS.md, then a smoke run of both programs, on every supported platform.
+# `blood build` needs Clang 16 or newer, which all of these runner images ship.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          # Keep in step with `toolchain` in workspace.blood, along with the checksums above.
+          VERSION: 0.0.25
+          PLATFORM: ${{ matrix.platform }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$PLATFORM.tar.gz"
+          if command -v sha256sum > /dev/null 2>&1; then
+            echo "$SHA256  $archive" | sha256sum -c -
+          else
+            echo "$SHA256  $archive" | shasum -a 256 -c -
+          fi
+          rm -rf "$RUNNER_TEMP/blood"
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          rm -f "$archive"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Show tool versions
+        run: |
+          blood --version
+          clang --version
+      - name: Check
+        run: blood --db "$RUNNER_TEMP/blood-db" check
+      - name: Lint
+        run: blood --db "$RUNNER_TEMP/blood-db" lint
+      - name: Test
+        run: blood --db "$RUNNER_TEMP/blood-db" test
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for app in bloodstream-daemon bloodstream; do
+            blood --db "$RUNNER_TEMP/blood-db" build "apps/$app" -o "$RUNNER_TEMP/bin/$app"
+          done
+      - name: Smoke run
+        run: |
+          "$RUNNER_TEMP/bin/bloodstream-daemon" --version
+          "$RUNNER_TEMP/bin/bloodstream-daemon" status
+          "$RUNNER_TEMP/bin/bloodstream" --version
