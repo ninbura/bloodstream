@@ -1,0 +1,17 @@
+.blood/
+.blood-db/
+/scratch/
+*.db
+*.db-*
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+.DS_Store
+._*
+*.swp
+*.swo
+.env
+.env.*
