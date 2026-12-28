@@ -1,0 +1,57 @@
+namespace bloodstream.clock
+
+/// The host's monotonic time as typed instants, in the same domain the platform stamps captured
+/// frames with. Pace against `Master` rather than reading this directly.
+pub shareable service Clock {
+    fn now() -> Pts
+    /// Returns once `now` is at or after `at`; at once when it already is.
+    fn wait_until(at: Pts) fails { Error }
+}
+
+/// Waits by sleeping, so it needs a clock that moves: over `std.sys.Clock.Fixed` a wait for a later
+/// instant never returns.
+pub layer Clock.Live: Clock needs { std.sys.Clock } {
+    fn now() -> Pts { host_now() }
+
+    fn wait_until(at: Pts) fails { Error } {
+        let deadline = at.rescale(Timebase.NANOS, .Up)?
+        loop {
+            let left = deadline.since(host_now())?
+            if left.ns <= 0 { break }
+            std.sys.Clock.sleep(left)
+        }
+    }
+}
+
+/// Virtual time from zero. It moves only when waited on, or through `std.sys.Clock.Test.advance`.
+pub bundle Clock.Sim = { std.sys.Clock.Test, Clock.Live }
+
+/// Saturates after 292 years of uptime, so reading the clock never fails.
+priv fn host_now() -> Pts needs { std.sys.Clock } {
+    Pts.new(std.num.min(std.sys.Clock.now(), std.i64.MAX.to_u64()).to_i64(), Timebase.NANOS)
+}
+
+/// The studio's single zero point. Everything paced from one `Master` agrees on when each frame
+/// starts, whatever its rate and whenever it joined.
+@derive(Copy, Eq, Show)
+pub struct Master {
+    priv epoch: Pts
+}
+
+/// Studio time zero is now.
+pub fn Master.start() -> Master needs { Clock } { Master { epoch: Clock.now() } }
+
+pub fn Master.now(master: Master) -> Pts needs { Clock } fails { Error } {
+    master.from_host(Clock.now())?
+}
+
+/// Studio time of a host instant, such as a capture timestamp; negative before the epoch.
+pub fn Master.from_host(master: Master, at: Pts) -> Pts fails { Error } {
+    Pts.new(at.since(master.epoch)?.ns, Timebase.NANOS)
+}
+
+/// First host nanosecond at or after studio time `at`.
+pub fn Master.to_host(master: Master, at: Pts) -> Pts fails { Error } {
+    let since_epoch = at.rescale(Timebase.NANOS, .Up)?
+    master.epoch.add(since_epoch.ticks())?
+}

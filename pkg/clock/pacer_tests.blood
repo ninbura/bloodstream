@@ -1,0 +1,215 @@
+namespace bloodstream.clock
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn rates() -> Vec<FrameRate> fails { Error } {
+    [
+        FrameRate.NTSC_23_976,
+        FrameRate.NTSC_29_97,
+        FrameRate.NTSC_59_94,
+        FrameRate.new(30, 1)?,
+        FrameRate.new(60, 1)?,
+        FrameRate.new(120, 1)?,
+    ]
+}
+
+priv fn draw_rate(mut t: std.Tape) -> FrameRate fails { Error } {
+    let all = rates()?
+    all[t.pick(all.len())]
+}
+
+/// Studio time `quarters` quarter-frames after frame 0.
+priv fn quarter(rate: FrameRate, quarters: i64) -> Pts fails { Error } {
+    Pts.new(quarters, Timebase.new(rate.den(), rate.num() * 4)?)
+}
+
+test "waiting lands exactly on the instant, and a past instant returns at once" {
+    provide { Clock.Sim } {
+        Clock.wait_until(Pts.new(90_000, Timebase.MPEG))?
+        assert Clock.now() == Pts.new(1, Timebase.new(1, 1)?)
+        Clock.wait_until(Pts.new(5, Timebase.NANOS))?
+        assert Clock.now() == Pts.new(1_000_000_000, Timebase.NANOS)
+    }
+}
+
+test "the live clock waits at least as long as asked" {
+    provide { std.sys.Clock.Live, Clock.Live } {
+        let until = Clock.now().add(2_000_000)?
+        Clock.wait_until(until)?
+        assert Clock.now() >= until
+    }
+}
+
+test "studio time counts from the epoch in both directions" {
+    provide { Clock.Sim } {
+        std.sys.Clock.Test.advance(std.time.nanos(700))
+        let master = Master.start()
+        assert master.now()?.ticks() == 0
+        assert master.from_host(Pts.new(200, Timebase.NANOS))?.ticks() == -500
+        assert master.to_host(Pts.new(300, Timebase.NANOS))?.ticks() == 1_000
+    }
+}
+
+test "a pacer hits every frame for hours without drifting" (seed: u64, mut t: std.Tape) {
+    provide { Clock.Sim } {
+        std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, 1_000_000_000)))
+        let master = Master.start()
+        let rate = draw_rate(mut t)?
+        std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, DAY_NS.to_u64())))
+        let pacer = Pacer.start(master, rate)?
+        let first = pacer.wait()?
+        for i in 1..50 {
+            let tick = pacer.wait()?
+            assert tick == Pacer.Tick { frame: first.frame + i.to_i64(), missed: 0 }
+            assert master.now()? == rate.frame_start(tick.frame, Timebase.NANOS)?
+        }
+    }
+}
+
+test "late wakeups never move later deadlines" (seed: u64, mut t: std.Tape) {
+    provide { Clock.Sim } {
+        let master = Master.start()
+        let rate = draw_rate(mut t)?
+        let pacer = Pacer.start(master, rate)?
+        let served: i64 = -1
+        for _ in 0..40 {
+            let tick = pacer.wait()?
+            assert tick.frame - tick.missed.to_i64() == served + 1
+            assert tick.frame == rate.frame_at(master.now()?)?
+            served = tick.frame
+            std.sys.Clock.Test.advance(std.time.nanos(t.uint_span(0, 100_000_000)))
+        }
+    }
+}
+
+test "a pacer joining mid-session shares frame numbers" {
+    provide { Clock.Sim } {
+        let master = Master.start()
+        let early = Pacer.start(master, FrameRate.NTSC_59_94)?
+        for _ in 0..7 { let _ = early.wait()? }
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        let joined = Pacer.start(master, FrameRate.NTSC_59_94)?
+        assert joined.wait()? == Pacer.Tick { frame: 7, missed: 0 }
+        assert early.wait()? == Pacer.Tick { frame: 7, missed: 0 }
+    }
+}
+
+test "drops, duplicates and late frames are told apart" {
+    let rate = FrameRate.NTSC_59_94
+    let slots = Slots.new(rate)?
+    assert slots.place(quarter(rate, 40)?)? == .OnTime(10)
+    assert slots.place(quarter(rate, 44)?)? == .OnTime(11)
+    assert slots.place(quarter(rate, 45)?)? == .Duplicate(11)
+    assert slots.place(quarter(rate, 60)?)? == .AfterGap { frame: 15, dropped: 3 }
+    assert slots.place(quarter(rate, 48)?)? == .Late(12)
+    assert slots.place(quarter(rate, 64)?)? == .OnTime(16)
+}
+
+test "a source at half or double the rate is reported as drops or duplicates" {
+    let rate = FrameRate.new(60, 1)?
+    let half = Slots.new(rate)?
+    let double = Slots.new(rate)?
+    let filled: i64 = 0
+    assert half.place(quarter(rate, 0)?)? == .OnTime(0)
+    for i in 1..20 {
+        let frame = i.to_i64() * 2
+        assert half.place(quarter(rate, frame * 4)?)? == .AfterGap { frame, dropped: 1 }
+    }
+    for i in 0..40 {
+        if double.place(quarter(rate, i.to_i64() * 2)?)? is .OnTime(_) { filled += 1 }
+    }
+    // Slots 0 to 20: the last frame, at 19.5, takes the slot after 19.
+    assert filled == 21
+}
+
+test "jitter around the halfway point never flaps" (seed: u64, mut t: std.Tape) {
+    let rate = draw_rate(mut t)?
+    let slots = Slots.new(rate)?
+    let fine = Timebase.new(rate.den(), rate.num() * 1_000)?
+    let first = t.int_span(0, 10_000_000)
+    // Thousandths of a frame: half a slot off, with jitter under a quarter frame either way.
+    let .OnTime(start) = slots.place(Pts.new(first * 1_000 + 500, fine))? else { return }
+    for step in 1..60 {
+        let i = step.to_i64()
+        let at = Pts.new((first + i) * 1_000 + 500 + t.int_span(-249, 249), fine)
+        let placed = slots.place(at)?
+        // The first frame may round either way, so its neighbour decides which slot run follows.
+        assert placed is .OnTime(_) || (i == 1 && placed is .Duplicate(_))
+        if placed is .OnTime(frame) { assert frame == start + i || frame == start + i - 1 }
+    }
+}
+
+test "a drifting source costs one correction per frame of drift" {
+    let rate = FrameRate.new(60, 1)?
+    let fine = Timebase.new(1, 60 * 1_000)?
+    let fast = Slots.new(rate)?
+    let slow = Slots.new(rate)?
+    let duplicates: i64 = 0
+    let dropped: u64 = 0
+    // One part in a thousand off, for ten frames' worth of drift.
+    for step in 0..10_000 {
+        let i = step.to_i64()
+        if fast.place(Pts.new(i * 999, fine))? is .Duplicate(_) { duplicates += 1 }
+        if slow.place(Pts.new(i * 1_001, fine))? is .AfterGap { dropped: n, .. } { dropped += n }
+    }
+    assert duplicates == 10
+    assert dropped == 10
+}
+
+test "placements account for every slot" (seed: u64, mut t: std.Tape) {
+    let rate = draw_rate(mut t)?
+    let slots = Slots.new(rate)?
+    let at: i64 = t.int_span(-1_000, 1_000_000)
+    let last: Option<i64> = .None
+    for _ in 0..60 {
+        match slots.place(quarter(rate, at)?)? {
+            .OnTime(frame) => {
+                if last is .Some(previous) { assert frame == previous + 1 }
+                last = .Some(frame)
+            }
+            .AfterGap { frame, dropped } => {
+                assert dropped > 0
+                assert last == .Some(frame - dropped.to_i64() - 1)
+                last = .Some(frame)
+            }
+            .Duplicate(frame) => { assert last == .Some(frame) }
+            .Late(frame) => { assert last is .Some(previous) && frame < previous }
+        }
+        at += t.int_span(-6, 14)
+    }
+}
+
+test "unrepresentable frame numbers fail instead of trapping" {
+    let rate = FrameRate.new(1, 1)?
+    let slots = Slots.new(rate)?
+    assert slots.place(Pts.new(std.i64.MAX, rate.timebase()))? == .OnTime(std.i64.MAX)
+    assert (try slots.place(Pts.new(0, rate.timebase()))) is .Err(.Overflow)
+    assert (try Slots.new(FrameRate.new(std.u32.MAX, 1)?)) is .Err(.Overflow)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_without_allocating(mut pacer: Pacer, mut slots: Slots, gop: Gop, sync: Sync) -> bool
+    needs { Clock } fails { Error } {
+    let previous: Option<i64> = .None
+    let idrs: u64 = 0
+    for _ in 0..240 {
+        let tick = pacer.wait()?
+        let at = FrameRate.NTSC_59_94.frame_start(tick.frame, Timebase.NANOS)?
+        if !(slots.place(at)? is .OnTime(_)) { return false }
+        if gop.needs_idr(tick.frame, previous) { idrs += 1 }
+        if !(sync.skew(at, at)? is .InSync) { return false }
+        previous = .Some(tick.frame)
+    }
+    idrs == 2
+}
+
+test "the per-frame path never touches the heap" {
+    let rate = FrameRate.NTSC_59_94
+    provide { Clock.Sim } {
+        let pacer = Pacer.start(Master.start(), rate)?
+        let slots = Slots.new(rate)?
+        let gop = Gop.new(rate, std.time.seconds(2))?
+        let sync = Sync.new(std.time.millis(0), std.time.millis(20))?
+        assert tick_without_allocating(mut pacer, mut slots, gop, sync)?
+    }
+}

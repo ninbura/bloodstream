@@ -1,0 +1,98 @@
+namespace bloodstream.clock
+
+/// Hands out constant-rate frame ticks. Each deadline comes from the frame number, never from the
+/// previous tick, so late wakeups do not add up.
+@derive(Copy, Eq, Show)
+pub struct Pacer {
+    priv master: Master
+    priv rate: FrameRate
+    priv next: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pacer.Tick {
+    /// Counted from the master's epoch, so pacers of one rate share numbers.
+    pub frame: i64
+    /// Slots right before `frame` that went by unserved. Constant-rate output still has to fill them.
+    pub missed: u64
+}
+
+/// The first tick is the first frame starting now or later.
+pub fn Pacer.start(master: Master, rate: FrameRate) -> Pacer needs { Clock } fails { Error } {
+    Pacer { master, rate, next: master.now()?.rescale(rate.timebase(), .Up)?.ticks() }
+}
+
+/// Host time the next tick is due.
+pub fn Pacer.deadline(pacer: Pacer) -> Pts fails { Error } {
+    pacer.master.to_host(pacer.rate.frame_start(pacer.next, Timebase.NANOS)?)?
+}
+
+/// Waits for the next tick. A caller that fell behind gets the newest frame already due.
+pub fn Pacer.wait(mut pacer: Pacer) -> Pacer.Tick needs { Clock } fails { Error } {
+    Clock.wait_until(pacer.deadline()?)?
+    let due = std.num.max(pacer.rate.frame_at(pacer.master.now()?)?, pacer.next)
+    let tick = Pacer.Tick { frame: due, missed: gap(pacer.next, due)? }
+    pacer.next = after(due)?
+    tick
+}
+
+/// Fits timestamps from a source with its own clock onto constant-rate frame slots.
+///
+/// A frame belongs to the slot after the previous one until it is three quarters of a frame off,
+/// and only then moves to its nearest slot. A source drifting past the halfway point therefore
+/// costs one drop or duplicate, where plain nearest-slot rounding would flip on every jitter.
+@derive(Copy, Eq, Show)
+pub struct Slots {
+    priv rate: FrameRate
+    /// A quarter of a frame per tick.
+    priv quarters: Timebase
+    priv last: Option<i64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Slots.Placement {
+    /// Fills the next slot, or is the first frame.
+    OnTime { frame: i64 }
+    /// Fills `frame` after leaving `dropped` slots empty.
+    AfterGap { frame: i64, dropped: u64 }
+    /// `frame` is already filled.
+    Duplicate { frame: i64 }
+    /// Arrived after a later slot was filled.
+    Late { frame: i64 }
+}
+
+/// Start over when a source reconnects or its timestamps jump.
+pub fn Slots.new(rate: FrameRate) -> Slots fails { Error } {
+    let den = rate.num().checked_mul(4) catch { std.Overflow => fail Error.Overflow }
+    Slots { rate, quarters: Timebase.new(rate.den(), den)?, last: .None }
+}
+
+/// `at` is studio time. Only `OnTime` and `AfterGap` fill a slot.
+pub fn Slots.place(mut slots: Slots, at: Pts) -> Slots.Placement fails { Error } {
+    let nearest = at.rescale(slots.rate.timebase(), .Nearest)?.ticks()
+    let .Some(last) = slots.last else {
+        slots.last = .Some(nearest)
+        return .OnTime(nearest)
+    }
+    let next = after(last)?
+    let center = next.checked_mul(4) catch { std.Overflow => fail Error.Overflow }
+    let slot = Pts.new(center, slots.quarters)
+    if slot.add(-3)? < at && at < slot.add(3)? {
+        slots.last = .Some(next)
+        return .OnTime(next)
+    }
+    if nearest < last { return .Late(nearest) }
+    if nearest == last { return .Duplicate(nearest) }
+    slots.last = .Some(nearest)
+    .AfterGap { frame: nearest, dropped: gap(next, nearest)? }
+}
+
+/// How many frames `from..to` holds; `to` is not before `from`.
+priv fn gap(from: i64, to: i64) -> u64 fails { Error } {
+    let frames = to.checked_sub(from) catch { std.Overflow => fail Error.Overflow }
+    frames.to_u64()
+}
+
+priv fn after(frame: i64) -> i64 fails { Error } {
+    frame.checked_add(1) catch { std.Overflow => fail Error.Overflow }
+}

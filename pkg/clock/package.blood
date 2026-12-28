@@ -1,5 +1,7 @@
-/// `bloodstream.clock`: exact media timestamps, timebases and rational frame rates.
+/// `bloodstream.clock`: exact media time, the studio master clock, frame pacing, keyframe schedule
+/// and A/V sync.
 Package {
     name: "bloodstream.clock"
     caps: []
+    test_caps: [.Clock]
 }

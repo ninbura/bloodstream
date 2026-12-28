@@ -1,0 +1,27 @@
+namespace bloodstream.clock
+
+priv fn millis(n: i64) -> Pts { Pts.new(n * 1_000_000, Timebase.NANOS) }
+
+test "skew names which side is early and by how much" {
+    let sync = Sync.new(std.time.millis(0), std.time.millis(20))?
+    assert sync.skew(millis(100), millis(120))? is .InSync
+    assert sync.skew(millis(100), millis(80))? is .InSync
+    assert sync.skew(millis(100), millis(121))? == .AudioLate(std.time.millis(21))
+    assert sync.skew(millis(100), millis(79))? == .AudioEarly(std.time.millis(21))
+}
+
+test "the audio delay corrects a known offset" {
+    let sync = Sync.new(std.time.millis(35), std.time.millis(0))?
+    assert sync.skew(millis(100), millis(65))? is .InSync
+    assert sync.shift_audio(millis(65))? == millis(100)
+}
+
+test "sync compares across the clocks of 48 kHz audio and 90 kHz video" {
+    let sync = Sync.new(std.time.millis(0), std.time.millis(1))?
+    let hour = Pts.new(3_600 * 48_000, Timebase.new(1, 48_000)?)
+    assert sync.skew(Pts.new(3_600 * 90_000, Timebase.MPEG), hour)? is .InSync
+}
+
+test "a negative tolerance is refused" {
+    assert (try Sync.new(std.time.millis(0), std.time.millis(-1))) is .Err(.NegativeTolerance)
+}

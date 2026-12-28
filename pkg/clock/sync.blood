@@ -1,0 +1,39 @@
+namespace bloodstream.clock
+
+/// How far sound may sit from its picture.
+@derive(Copy, Eq, Show)
+pub struct Sync {
+    priv audio_delay: std.time.Duration
+    priv tolerance: std.time.Duration
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sync.Skew {
+    InSync
+    /// Sound is heard before its picture.
+    AudioEarly { by: std.time.Duration }
+    /// Sound is heard after its picture.
+    AudioLate { by: std.time.Duration }
+}
+
+/// `audio_delay` is the user's correction, added to every audio timestamp; negative plays sooner.
+pub fn Sync.new(audio_delay: std.time.Duration, tolerance: std.time.Duration) -> Sync fails { Error } {
+    if tolerance.ns < 0 { fail Error.NegativeTolerance }
+    Sync { audio_delay, tolerance }
+}
+
+/// When audio captured at `at` should play.
+pub fn Sync.shift_audio(sync: Sync, at: Pts) -> Pts fails { Error } {
+    at.rescale(Timebase.NANOS, .Nearest)?.add(sync.audio_delay.ns)?
+}
+
+/// Compares one moment's picture and sound, before the audio delay is applied. A skew of exactly the
+/// tolerance is in sync.
+pub fn Sync.skew(sync: Sync, video: Pts, audio: Pts) -> Sync.Skew fails { Error } {
+    let heard = sync.shift_audio(audio)?
+    let late = heard.since(video)?
+    if late > sync.tolerance { return .AudioLate(late) }
+    let early = video.since(heard)?
+    if early > sync.tolerance { return .AudioEarly(early) }
+    .InSync
+}
