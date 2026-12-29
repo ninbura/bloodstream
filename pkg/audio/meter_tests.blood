@@ -66,6 +66,23 @@ test "EBU Tech 3341 case 6: surround channels weigh more, and the LFE nothing" {
     assert_level(meter.loudness().integrated, -23.0)
 }
 
+test "only side channels weigh more, whatever the layout" {
+    let layouts: [Layout; 2] = [.Surround71, .Discrete(ChannelCount(8))]
+    for layout in layouts {
+        for c in 0..8 {
+            let meter = Meter.new(layout, RATE)
+            play(mut meter, RATE, 500, [if i == c { .Some(-20.0) } else { .None } for i in 0..8])?
+            let momentary = meter.loudness().momentary
+            if layout is .Surround71 && c == 3 {
+                assert momentary is .None
+            } else {
+                // 1.41 is 1.5 LU.
+                assert_level(momentary, if layout is .Surround71 && c >= 6 { -21.5 } else { -23.0 })
+            }
+        }
+    }
+}
+
 test "the true peak finds what falls between samples" {
     // At a quarter of the sample rate and 45 degrees, every sample misses the crest by 3 dB.
     let meter = Meter.new(.Mono, RATE)
@@ -93,10 +110,12 @@ test "silence and too little audio have no loudness" {
     play(mut meter, RATE, 100, both(-20.0))?
     assert meter.loudness().momentary.is_some()
     assert meter.loudness().short_term is .None
+    let before = meter.loudness().integrated
     play(mut meter, RATE, 5_000, [.None, .None])?
     assert meter.loudness().momentary is .None
     assert meter.loudness().short_term is .None
-    assert meter.loudness().integrated.is_some()
+    // The blocks that still hold the end of the tone count, and the silent ones do not.
+    assert before is .Some(tone) && meter.loudness().integrated is .Some(level) && level <= tone && level > tone - 3.0
 }
 
 test "a reset meter measures like a new one" {

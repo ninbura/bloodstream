@@ -4,8 +4,9 @@ namespace bloodstream.audio
 
 /// One writer and one reader over a fixed number of frames.
 ///
-/// Position survives overflow: frames that do not fit are replaced by as many silent ones, so the
-/// Nth frame read is the Nth frame written or silence, and what follows is never early.
+/// Frames that do not fit are lost, and everything after them comes out that much too early. When
+/// [[Ring.Reader.lost]] rises, the mixing thread fell a whole ring behind: empty the ring and place
+/// the source anew with [[Mixer.start_at]].
 pub struct Ring {
     /// `f32` bits.
     priv samples: Vec<Atomic<u32>>
@@ -16,13 +17,12 @@ pub struct Ring {
     priv written: std.sync.CachePadded<Atomic<u64>>
     /// Frames ever freed. Only the reader moves it, with `Release` once done with the samples.
     priv read: std.sync.CachePadded<Atomic<u64>>
+    /// Only the writer changes it.
     priv lost: Atomic<u64>
 }
 
 pub linear struct Ring.Writer {
     priv ring: Shared<Ring>
-    /// Lost frames whose silence has not been stored yet.
-    priv owed: u64
 }
 
 pub linear struct Ring.Reader {
@@ -41,7 +41,7 @@ pub fn Ring.new(channels: ChannelCount, frames: FrameCount) -> (Ring.Writer, Rin
         lost: Atomic.new(0u64),
     })
     let reader = Ring.Reader { ring: shared.share() }
-    (Ring.Writer { ring: move shared, owed: 0 }, move reader)
+    (Ring.Writer { ring: move shared }, move reader)
 }
 
 /// The smallest power of two holding `frames`.
@@ -53,33 +53,23 @@ priv fn power_of_two(frames: u64) -> u64 {
 
 /// Stores interleaved frames, answering how many fit. The rest are lost.
 pub fn Ring.Writer.write(mut writer: Ring.Writer, samples: [f32]) -> u64 fails { Error } {
-    let owed = writer.owed
     let frames = whole_frames(samples.len(), writer.ring.with { ring => ring.channels })?
-    let (kept, still_owed) = writer.ring.with { ring => ring.store(samples, frames, owed) }
-    writer.owed = still_owed
-    kept
+    writer.ring.with { ring => ring.store(samples, frames) }
 }
 
-/// Pays off `owed` silent frames before storing any new one. Answers the frames kept and the
-/// silence now owed.
-priv fn Ring.store(ring: Ring, samples: [f32], frames: u64, owed: u64) -> (u64, u64) {
+priv fn Ring.store(ring: Ring, samples: [f32], frames: u64) -> u64 {
     let written = ring.written.value.load(.Relaxed)
     let space = ring.capacity - (written - ring.read.value.load(.Acquire))
-    let silent = std.num.min(owed, space)
-    for i in 0..silent {
-        let at = ring.slot(written + i)
-        for c in 0..ring.channels { ring.samples[at + c].store(0, .Relaxed) }
-    }
-    let kept = std.num.min(frames, space - silent)
+    let kept = std.num.min(frames, space)
     for i in 0..kept {
-        let at = ring.slot(written + silent + i)
+        let at = ring.slot(written + i)
         for c in 0..ring.channels {
             ring.samples[at + c].store(samples[i * ring.channels + c].to_bits(), .Relaxed)
         }
     }
-    ring.written.value.store(written + silent + kept, .Release)
-    if kept < frames { ring.lost.fetch_add(frames - kept, .Relaxed) }
-    (kept, owed - silent + (frames - kept))
+    if kept < frames { ring.lost.store(ring.lost.load(.Relaxed) + (frames - kept), .Relaxed) }
+    if kept > 0 { ring.written.value.store(written + kept, .Release) }
+    kept
 }
 
 /// Index of the first sample of `frame`.
@@ -87,7 +77,7 @@ priv fn Ring.store(ring: Ring, samples: [f32], frames: u64, owed: u64) -> (u64, 
 priv fn Ring.slot(ring: Ring, frame: u64) -> u64 { (frame & (ring.capacity - 1)) * ring.channels }
 
 pub fn Ring.Writer.close(move writer: Ring.Writer) {
-    let Ring.Writer { ring, owed: _ } = move writer
+    let Ring.Writer { ring } = move writer
     ring.release()
 }
 
@@ -98,7 +88,7 @@ pub fn Ring.Reader.len(reader: Ring.Reader) -> u64 {
     reader.ring.with { ring => ring.written.value.load(.Acquire) - ring.read.value.load(.Relaxed) }
 }
 
-/// Frames the writer had no room for.
+/// Frames that did not fit, ever.
 pub fn Ring.Reader.lost(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.lost.load(.Relaxed) } }
 
 /// Copies the oldest frames into `out` without freeing them, answering how many whole frames it

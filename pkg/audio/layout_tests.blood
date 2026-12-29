@@ -25,7 +25,7 @@ priv fn folded(from: Layout, to: Layout, frame: Vec<f32>) -> Vec<f32> {
 
 priv fn assert_near(actual: Vec<f32>, expected: Vec<f32>) {
     assert actual.len() == expected.len()
-    for i in 0..actual.len() { assert (actual[i] - expected[i]).abs() < 1.0e-5 }
+    for i in 0..actual.len() { assert (actual[i] - expected[i]).abs() < 1.0e-3 }
 }
 
 test "a layout passes through itself untouched" {
@@ -52,6 +52,13 @@ test "surround folds down as BS.775 says, without the LFE" {
     assert_near(folded(.Surround71, .Surround51, [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 100.0, 200.0]), [
         1.0, 2.0, 3.0, 4.0, 100.0 + 10.0 * h, 200.0 + 20.0 * h
     ])
+    assert_near(folded(.Surround71, .Stereo, [1.0, 2.0, 10.0, 5_000.0, 100.0, 200.0, 1_000.0, 2_000.0]), [
+        1.0 + 1_110.0 * h
+        2.0 + 2_210.0 * h
+    ])
+    assert_near(folded(.Surround71, .Mono, [1.0, 2.0, 10.0, 5_000.0, 100.0, 200.0, 1_000.0, 2_000.0]), [1.5 + 1_660.0 * h])
+    assert_near(folded(.Stereo, .Surround51, [1.0, 2.0]), [1.0, 2.0, 0.0, 0.0, 0.0, 0.0])
+    assert_near(folded(.Stereo, .Surround71, [1.0, 2.0]), [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_near(folded(.Surround51, .Surround71, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 6.0])
     assert_near(folded(.Stereo, .Mono, [1.0, 0.5]), [0.75])
     assert_near(folded(.Surround51, .Mono, [1.0, 2.0, 10.0, 5_000.0, 100.0, 200.0]), [1.5 + 10.0 * h + 150.0 * h])

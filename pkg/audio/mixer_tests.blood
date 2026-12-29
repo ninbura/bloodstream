@@ -73,6 +73,31 @@ test "a delayed route plays each sample exactly that many frames late" {
     }
 }
 
+test "a longer delay finds the history that was kept, and silence before it" {
+    let (mixer, source, track) = wired(4, 4, Route {})?
+    // Reach 8, so the ring holds 8 frames until a delay needs more.
+    for i in 0..5 { let _ = mixer.write(source, [(i * 4 + j + 1).to_f32() for j in 0..4])?; mixer.mix() }
+    mixer.route(source, track, Route { delay: 20 })?
+    assert mixed(mut mixer, track, 1)? == [0.0, 0.0, 0.0, 0.0]
+    // Fades in the last four samples written, 17 to 20.
+    mixer.route(source, track, Route { delay: 8 })?
+    assert mixed(mut mixer, track, 1)? == [4.25, 9.0, 14.25, 20.0]
+}
+
+test "a longer delay never replays frames that a new start dropped" {
+    let mixer = Mixer.new(RATE, 4)
+    let source = mixer.push_source(source_of(.Mono, 4))
+    let track = mixer.push_track(Track { name: "track", layout: .Mono })
+    mixer.route(source, track, Route {})?
+    let _ = mixer.write(source, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    mixer.mix()
+    // These take the places of frames 0 to 3.
+    let _ = mixer.write(source, [9.0, 10.0, 11.0, 12.0])?
+    mixer.start_at(source, 4)?
+    mixer.route(source, track, Route { delay: 4 })?
+    for sample in mixed(mut mixer, track, 4)? { assert sample == 0.0 }
+}
+
 test "changed settings fade in over one block instead of clicking" {
     let (mixer, source, track) = wired(4, 60, Route {})?
     let ones: Vec<f32> = Vec.filled(32, 1.0)
@@ -224,6 +249,22 @@ test "a ring empties into its source as far as there is room" {
     assert refused is .Err(.ChannelMismatch)
 }
 
+test "a live source started its latency ahead never starves" {
+    for rate in [44_100u32, 48_000, 96_000, 192_000, 8_000] {
+        let mixer = Mixer.new(RATE, 480)
+        let source = mixer.push_source(Source { name: "", layout: .Mono, rate: SampleRate(rate), lookahead: 960 })
+        let latency = mixer.latency(source) ?? 0
+        assert (latency == 0) == (rate == 48_000)
+        mixer.start_at(source, latency)?
+        let tick: Vec<f32> = Vec.filled(rate.to_u64() / 100, 0.5)
+        for _ in 0..20 {
+            assert mixer.write(source, tick)? == tick.len()
+            mixer.mix()
+        }
+        assert mixer.stats(source) is .Some(stats) && stats.starved == 0 && stats.late == 0
+    }
+}
+
 test "a source at another rate stays in time with the mixer" {
     let hz = 1_000.0f64
     for rate in [44_100u32, 96_000, 32_000] {
@@ -268,6 +309,8 @@ priv struct Oracle {
     priv next: u64
     /// By sample, `channels` to a frame.
     priv heard: Vec<f32>
+    priv starved: u64 = 0
+    priv late: u64 = 0
 }
 
 @derive(Copy)
@@ -342,6 +385,11 @@ test "any mix of sources, routes, gaps and stalls matches adding it up sample by
             }
             3 => {
                 mixer.mix()
+                for source in mut sources {
+                    for frame in position..position + block { if frame >= source.next { source.starved += 1 } }
+                    assert mixer.stats(source.id) is .Some(stats)
+                        && (stats.starved, stats.late) == (source.starved, source.late)
+                }
                 for r in 0..tracks.len() {
                     let outputs = track_layouts[r].channels().to_u64()
                     let expected: Vec<f32> = Vec.filled(block * outputs, 0.0)
@@ -361,12 +409,12 @@ test "any mix of sources, routes, gaps and stalls matches adding it up sample by
                         routes.insert((from, r), OracleRoute { route: state.route, applied: to })
                     }
                     let actual = mixer.block(tracks[r])?
-                    for i in 0..expected.len() { assert (actual[i] - expected[i]).abs() < 0.01 }
+                    for i in 0..expected.len() { assert (actual[i] - expected[i]).abs() < 0.0001 }
                 }
             }
             _ => {
                 let frames = t.pick(25)
-                let samples = [(count + i + 1).to_f32() / 16.0 for i in 0..frames * sources[s].channels]
+                let samples = [((count + i) * 37 % 1_009 + 1).to_f32() / 256.0 for i in 0..frames * sources[s].channels]
                 count += samples.len()
                 let end = position + block + sources[s].lookahead
                 let room = if sources[s].next < end { end - sources[s].next } else { 0 }
@@ -374,7 +422,7 @@ test "any mix of sources, routes, gaps and stalls matches adding it up sample by
                 assert mixer.write(sources[s].id, samples)? == taken
                 for i in 0..taken {
                     let frame = sources[s].next + i
-                    if frame < position { continue }
+                    if frame < position { sources[s].late += 1; continue }
                     for c in 0..sources[s].channels {
                         sources[s].heard[frame * sources[s].channels + c] = samples[i * sources[s].channels + c]
                     }

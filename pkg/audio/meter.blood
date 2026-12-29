@@ -42,9 +42,9 @@ priv const STEPS: u64 = 30
 /// Steps in the 400 ms window.
 priv const MOMENTARY_STEPS: u64 = 4
 
-/// Gating blocks between -70 and +30 LUFS, 0.1 LU per bin. Bins keep their energy, so binning only
+/// Gating blocks between -70 and +50 LUFS, 0.1 LU per bin. Bins keep their energy, so binning only
 /// decides which blocks the relative gate drops, to within 0.1 LU.
-priv const BINS: u64 = 1_000
+priv const BINS: u64 = 1_200
 
 @derive(Copy)
 priv struct Meter.Bin {

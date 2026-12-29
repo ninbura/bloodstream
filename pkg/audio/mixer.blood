@@ -3,9 +3,9 @@ namespace bloodstream.audio
 
 @derive(Copy, Eq, Show)
 pub enum Error {
-    /// The track was removed, or another mixer issued the id.
+    /// The track was removed.
     UnknownTrack
-    /// The source was removed, or another mixer issued the id.
+    /// The source was removed.
     UnknownSource
     /// The samples end partway through a frame.
     PartialFrame
@@ -86,6 +86,8 @@ priv struct Mixer.Bus {
 ///
 /// `mix`, `write` and `pull` never allocate. The other calls may, so keep a mixer on a mixing thread
 /// and feed it from capture callbacks through a [[Ring]].
+///
+/// Ids belong to the mixer that issued them; another mixer may mistake them for its own.
 pub struct Mixer {
     priv rate: SampleRate
     priv block: BlockSize
@@ -200,12 +202,22 @@ pub fn Mixer.route_between(mixer: Mixer, source: SourceId, track: TrackId) -> Op
 /// Makes the next frame written to `source` play at `frame` of the timeline. Drops frames already
 /// written for `frame` or later. Call it when capture starts, and again after a break in it.
 ///
-/// Start live sources a little ahead of [[Mixer.position]]: samples written after their block is
-/// mixed are too late to be heard.
+/// Start live sources ahead of [[Mixer.position]], by at least [[Mixer.latency]] plus however
+/// unevenly their samples arrive: samples written after their block is mixed are too late to be heard.
 pub fn Mixer.start_at(mut mixer: Mixer, source: SourceId, frame: u64) fails { Error } {
     let .Some(at) = source_index(mixer.sources, source) else { fail Error.UnknownSource }
     let sources = mixer.sources.values_mut()
     sources[at].start_at(frame, mixer.mixed)
+}
+
+/// How far behind what was written the source's converter runs, in frames at the mixer's rate. Zero
+/// for a source already at that rate.
+pub fn Mixer.latency(mixer: Mixer, source: SourceId) -> Option<u64> {
+    let at = source_index(mixer.sources, source)?
+    let converter = mixer.sources.values_view()[at].converter.channels[0]
+    let held = converter.latency_samples() * converter.output_rate().to_u64()
+    let rate = converter.input_rate().to_u64()
+    .Some((held + rate - 1) / rate)
 }
 
 /// Appends interleaved frames at the source's own rate. Answers how many it took, which is all of
@@ -355,6 +367,8 @@ priv struct Timeline {
     priv next: u64
     /// End of the stored frames, in `mixed..=mixed + reach`.
     priv filled: u64
+    /// First frame whose place no later one has taken, even one that `start_at` dropped since.
+    priv oldest: u64
     priv starved: u64 = 0
     priv late: u64 = 0
     /// Where `pull` holds frames on their way in.
@@ -368,7 +382,7 @@ priv fn Timeline.new(move source: Source, rate: SampleRate, block: BlockSize, mi
     let converter = Converter.new(channels, source.rate, rate)
     let samples = Vec.filled(capacity * channels, 0.0)
     let chunk = Vec.filled(CHUNK * channels, 0.0)
-    Timeline { source, channels, converter, samples, capacity, reach, next: mixed, filled: mixed, chunk }
+    Timeline { source, channels, converter, samples, capacity, reach, next: mixed, filled: mixed, oldest: mixed, chunk }
 }
 
 /// Index of the first sample of the frame `delay` before `frame`, which may lie before the start.
@@ -382,9 +396,9 @@ priv fn Timeline.reach_back(mut timeline: Timeline, delay: u64) {
     let capacity = power_of_two(timeline.reach + delay)
     if capacity <= timeline.capacity { return }
     let samples: Vec<f32> = Vec.filled(capacity * timeline.channels, 0.0)
-    for age in 1..=std.num.min(timeline.capacity, timeline.filled) {
-        let from = timeline.slot(timeline.filled, age)
-        let to = ((timeline.filled - age) & (capacity - 1)) * timeline.channels
+    for frame in timeline.oldest..timeline.filled {
+        let from = timeline.slot(frame, 0)
+        let to = (frame & (capacity - 1)) * timeline.channels
         for c in 0..timeline.channels { samples[to + c] = timeline.samples[from + c] }
     }
     timeline.samples = samples
@@ -437,16 +451,21 @@ priv fn Timeline.place(mut timeline: Timeline, count: u64, mixed: u64) {
                 timeline.samples[at + c] = timeline.converter.frames[i * timeline.channels + c]
             }
         }
-        timeline.filled = end
+        timeline.fill_to(end)
     }
     timeline.next = end
+}
+
+priv fn Timeline.fill_to(mut timeline: Timeline, end: u64) {
+    timeline.filled = end
+    timeline.oldest = std.num.max(timeline.oldest + timeline.capacity, end) - timeline.capacity
 }
 
 priv fn Timeline.silence_until(mut timeline: Timeline, end: u64) {
     while timeline.filled < end {
         let at = timeline.slot(timeline.filled, 0)
         for c in 0..timeline.channels { timeline.samples[at + c] = 0.0 }
-        timeline.filled += 1
+        timeline.fill_to(timeline.filled + 1)
     }
 }
 
