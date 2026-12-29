@@ -1,0 +1,510 @@
+namespace bloodstream.audio
+
+priv const RATE: SampleRate = 48_000
+
+priv fn source_of(layout: Layout, lookahead: FrameCount) -> Source {
+    Source { name: "source", layout, rate: RATE, lookahead }
+}
+
+/// One mono source on one mono track, already past the new route's fade.
+priv fn wired(block: BlockSize, lookahead: FrameCount, route: Route) -> (Mixer, SourceId, TrackId) fails { Error } {
+    let mixer = Mixer.new(RATE, block)
+    let source = mixer.push_source(source_of(.Mono, lookahead))
+    let track = mixer.push_track(Track { name: "track", layout: .Mono })
+    mixer.route(source, track, route)?
+    mixer.mix()
+    mixer.start_at(source, mixer.position())?
+    (mixer, source, track)
+}
+
+/// The next `blocks` blocks of `track` end to end.
+priv fn mixed(mut mixer: Mixer, track: TrackId, blocks: u64) -> Vec<f32> fails { Error } {
+    let out: Vec<f32> = []
+    for _ in 0..blocks {
+        mixer.mix()
+        for sample in mixer.block(track)? { out.push(sample) }
+    }
+    out
+}
+
+test "every source reaches every track it is routed to, and no other" {
+    let mixer = Mixer.new(RATE, 4)
+    let voice = mixer.push_source(source_of(.Mono, 8))
+    let game = mixer.push_source(source_of(.Stereo, 8))
+    let both = mixer.push_track(Track { name: "both", layout: .Stereo })
+    let clean = mixer.push_track(Track { name: "clean", layout: .Mono })
+    mixer.route(voice, both, Route {})?
+    mixer.route(game, both, Route { gain: Gain.from_linear(0.5)? })?
+    mixer.route(voice, clean, Route { polarity: .Inverted })?
+    mixer.mix()
+    for id in [voice, game] { mixer.start_at(id, mixer.position())? }
+    assert mixer.write(voice, [1.0, 2.0, 3.0, 4.0])? == 4
+    assert mixer.write(game, [10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0])? == 4
+    mixer.mix()
+    assert mixer.block(both)? == [6.0, 11.0, 7.0, 12.0, 8.0, 13.0, 9.0, 14.0]
+    assert mixer.block(clean)? == [-1.0, -2.0, -3.0, -4.0]
+}
+
+test "a mixer holds hundreds of tracks and finds each by id" {
+    let mixer = Mixer.new(RATE, 1)
+    let source = mixer.push_source(source_of(.Mono, 4))
+    let tracks = [mixer.push_track(Track { name: "track $i", layout: .Mono }) for i in 0..300]
+    for i in 0..tracks.len() { mixer.route(source, tracks[i], Route { gain: Gain.from_linear(i.to_f32() / 8.0)? })? }
+    mixer.mix()
+    mixer.start_at(source, mixer.position())?
+    let _ = mixer.write(source, [1.0])?
+    mixer.mix()
+    for i in 0..tracks.len() {
+        assert mixer.track(tracks[i]) is .Some(track) && track.name == "track $i"
+        assert mixer.block(tracks[i])? == [i.to_f32() / 8.0]
+    }
+}
+
+test "a delayed route plays each sample exactly that many frames late" {
+    for delay in [0u32, 1, 3, 4, 5, 1_000] {
+        let (mixer, source, track) = wired(4, 0, Route { delay: FrameCount(delay) })?
+        let _ = mixer.write(source, [1.0, 2.0])?
+        let out = mixed(mut mixer, track, 300)?
+        for i in 0..out.len() {
+            let late = delay.to_u64()
+            let expected: f32 = if i == late { 1.0 } else if i == late + 1 { 2.0 } else { 0.0 }
+            assert out[i] == expected
+        }
+    }
+}
+
+test "a longer delay finds the history that was kept, and silence before it" {
+    let (mixer, source, track) = wired(4, 4, Route {})?
+    // Reach 8, so the ring holds 8 frames until a delay needs more.
+    for i in 0..5 { let _ = mixer.write(source, [(i * 4 + j + 1).to_f32() for j in 0..4])?; mixer.mix() }
+    mixer.route(source, track, Route { delay: 20 })?
+    assert mixed(mut mixer, track, 1)? == [0.0, 0.0, 0.0, 0.0]
+    // Fades in the last four samples written, 17 to 20.
+    mixer.route(source, track, Route { delay: 8 })?
+    assert mixed(mut mixer, track, 1)? == [4.25, 9.0, 14.25, 20.0]
+}
+
+test "a longer delay never replays frames that a new start dropped" {
+    let mixer = Mixer.new(RATE, 4)
+    let source = mixer.push_source(source_of(.Mono, 4))
+    let track = mixer.push_track(Track { name: "track", layout: .Mono })
+    mixer.route(source, track, Route {})?
+    let _ = mixer.write(source, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    mixer.mix()
+    // These take the places of frames 0 to 3.
+    let _ = mixer.write(source, [9.0, 10.0, 11.0, 12.0])?
+    mixer.start_at(source, 4)?
+    mixer.route(source, track, Route { delay: 4 })?
+    for sample in mixed(mut mixer, track, 4)? { assert sample == 0.0 }
+}
+
+test "changed settings fade in over one block instead of clicking" {
+    let (mixer, source, track) = wired(4, 60, Route {})?
+    let ones: Vec<f32> = Vec.filled(32, 1.0)
+    let _ = mixer.write(source, ones)?
+    assert mixed(mut mixer, track, 1)? == [1.0, 1.0, 1.0, 1.0]
+    mixer.route(source, track, Route { muted: true })?
+    assert mixed(mut mixer, track, 2)? == [0.75, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mixer.route(source, track, Route { polarity: .Inverted })?
+    assert mixed(mut mixer, track, 2)? == [-0.25, -0.5, -0.75, -1.0, -1.0, -1.0, -1.0, -1.0]
+}
+
+test "a changed delay crossfades between the two moments" {
+    let (mixer, source, track) = wired(4, 60, Route {})?
+    let _ = mixer.write(source, [i.to_f32() for i in 0..16])?
+    let _ = mixed(mut mixer, track, 1)?
+    mixer.route(source, track, Route { delay: 4 })?
+    // From frame i to frame i - 4, a quarter further each frame.
+    assert mixed(mut mixer, track, 2)? == [3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+}
+
+test "late samples are dropped, and the ones on time stay in their place" {
+    let (mixer, source, track) = wired(4, 4, Route {})?
+    mixer.mix()
+    assert mixer.write(source, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])? == 6
+    assert mixer.stats(source) == .Some(Source.Stats { waiting: 2, starved: 8, late: 4 })
+    assert mixed(mut mixer, track, 1)? == [5.0, 6.0, 0.0, 0.0]
+    assert mixer.stats(source) == .Some(Source.Stats { waiting: 0, starved: 10, late: 4 })
+    // The two missing frames were due during that block.
+    assert mixer.write(source, [7.0, 8.0, 9.0])? == 3
+    assert mixed(mut mixer, track, 1)? == [9.0, 0.0, 0.0, 0.0]
+}
+
+test "waiting for a scheduled start is not starvation" {
+    let (mixer, source, track) = wired(4, 4, Route {})?
+    let before = mixer.stats(source)
+    mixer.start_at(source, mixer.position() + 6)?
+    assert mixed(mut mixer, track, 1)? == [0.0, 0.0, 0.0, 0.0]
+    assert mixer.write(source, [1.0, 2.0, 3.0])? == 3
+    assert mixed(mut mixer, track, 2)? == [0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0]
+    assert before is .Some(old) && mixer.stats(source) is .Some(now) && now.starved == old.starved + 3
+}
+
+test "starting again drops what was written for later" {
+    let (mixer, source, track) = wired(4, 12, Route {})?
+    let _ = mixer.write(source, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    mixer.start_at(source, mixer.position() + 2)?
+    let _ = mixer.write(source, [9.0])?
+    assert mixed(mut mixer, track, 2)? == [1.0, 2.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+test "starting again without writing leaves silence, not what was there" {
+    let (mixer, source, track) = wired(4, 12, Route {})?
+    let _ = mixer.write(source, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    mixer.start_at(source, mixer.position() + 2)?
+    assert mixed(mut mixer, track, 2)? == [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+test "a gap before a scheduled start never replays old samples" {
+    let (mixer, source, track) = wired(4, 12, Route {})?
+    let ones: Vec<f32> = Vec.filled(16, 1.0)
+    for _ in 0..4 {
+        let _ = mixer.write(source, ones)?
+        mixer.mix()
+    }
+    mixer.start_at(source, mixer.position() + 6)?
+    let _ = mixer.write(source, [2.0])?
+    assert mixed(mut mixer, track, 2)? == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0]
+    mixer.start_at(source, mixer.position() + 6)?
+    let _ = mixer.write(source, [3.0])?
+    assert mixed(mut mixer, track, 2)? == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0]
+}
+
+test "starting again forgets what the rate converter was still holding" {
+    let mixer = Mixer.new(RATE, 480)
+    let source = mixer.push_source(Source { name: "", layout: .Mono, rate: SampleRate(44_100), lookahead: 480 })
+    let track = mixer.push_track(Track { name: "", layout: .Mono })
+    mixer.route(source, track, Route {})?
+    let loud: Vec<f32> = Vec.filled(400, 1.0)
+    let quiet: Vec<f32> = Vec.filled(400, 0.0)
+    let _ = mixer.write(source, loud)?
+    mixer.mix()
+    mixer.start_at(source, mixer.position())?
+    let _ = mixer.write(source, quiet)?
+    for sample in mixed(mut mixer, track, 1)? { assert sample == 0.0 }
+}
+
+test "a source takes no more than its lookahead past the next block" {
+    let (mixer, source, _) = wired(4, 3, Route {})?
+    let samples: Vec<f32> = Vec.filled(10, 1.0)
+    assert mixer.write(source, samples)? == 7
+    assert mixer.write(source, samples)? == 0
+    mixer.mix()
+    assert mixer.write(source, samples)? == 4
+}
+
+test "samples that are not finite become silence" {
+    let (mixer, source, track) = wired(4, 0, Route {})?
+    let _ = mixer.write(source, [std.f32.NAN, 1.0, std.f32.INFINITY, std.f32.NEG_INFINITY])?
+    assert mixed(mut mixer, track, 1)? == [0.0, 1.0, 0.0, 0.0]
+}
+
+test "removed sources and tracks are gone, and their ids never name a successor" {
+    let (mixer, source, track) = wired(4, 0, Route {})?
+    let other = mixer.push_track(Track { name: "other", layout: .Mono })
+    mixer.route(source, other, Route { delay: 2 })?
+    assert mixer.route_between(source, other) == .Some(Route { delay: 2 })
+    mixer.remove_track(track)?
+    assert mixer.route_between(source, track) is .None
+    assert mixer.push_track(Track { name: "track", layout: .Mono }) != track
+    mixer.remove_source(source)?
+    assert mixer.route_between(source, other) is .None
+    assert mixer.push_source(source_of(.Mono, 0)) != source
+    assert mixer.track(track) is .None
+    assert mixer.source(source) is .None
+    assert mixer.stats(source) is .None
+    assert !mixer.unroute(source, other)
+    assert (try mixer.block(track)) is .Err(.UnknownTrack)
+    assert (try mixer.remove_track(track)) is .Err(.UnknownTrack)
+    assert (try mixer.remove_source(source)) is .Err(.UnknownSource)
+    assert (try mixer.write(source, [1.0])) is .Err(.UnknownSource)
+    assert (try mixer.start_at(source, 0)) is .Err(.UnknownSource)
+    assert (try mixer.route(source, other, Route {})) is .Err(.UnknownSource)
+    mixer.mix()
+    assert mixer.block(other)? == [0.0, 0.0, 0.0, 0.0]
+}
+
+test "a source refuses part of a frame" {
+    let mixer = Mixer.new(RATE, 4)
+    let source = mixer.push_source(source_of(.Stereo, 4))
+    assert (try mixer.write(source, [1.0, 2.0, 3.0])) is .Err(.PartialFrame)
+}
+
+test "a ring empties into its source as far as there is room" {
+    let (mixer, source, track) = wired(4, 2, Route {})?
+    let (writer, reader) = Ring.new(ChannelCount(1), FrameCount(16))
+    let _ = writer.write([(i + 1).to_f32() for i in 0..9]) ?? 0
+    let first = mixer.pull(source, mut reader) ?? 0
+    let left = reader.len()
+    let head = mixed(mut mixer, track, 1) ?? []
+    let second = mixer.pull(source, mut reader) ?? 0
+    let tail = mixed(mut mixer, track, 2) ?? []
+    let stereo = mixer.push_source(source_of(.Stereo, 0))
+    let refused = try mixer.pull(stereo, mut reader)
+    writer.close()
+    reader.close()
+    assert (first, left, second) == (6, 3, 3)
+    assert head == [1.0, 2.0, 3.0, 4.0]
+    assert tail == [5.0, 6.0, 7.0, 8.0, 9.0, 0.0, 0.0, 0.0]
+    assert refused is .Err(.ChannelMismatch)
+}
+
+test "a live source started its latency ahead never starves" {
+    for rate in [44_100u32, 48_000, 96_000, 192_000, 8_000] {
+        let mixer = Mixer.new(RATE, 480)
+        let source = mixer.push_source(Source { name: "", layout: .Mono, rate: SampleRate(rate), lookahead: 960 })
+        let latency = mixer.latency(source) ?? 0
+        assert (latency == 0) == (rate == 48_000)
+        mixer.start_at(source, latency)?
+        let tick: Vec<f32> = Vec.filled(rate.to_u64() / 100, 0.5)
+        for _ in 0..20 {
+            assert mixer.write(source, tick)? == tick.len()
+            mixer.mix()
+        }
+        assert mixer.stats(source) is .Some(stats) && stats.starved == 0 && stats.late == 0
+    }
+}
+
+test "a source at another rate stays in time with the mixer" {
+    let hz = 1_000.0f64
+    for rate in [44_100u32, 96_000, 32_000] {
+        let mixer = Mixer.new(RATE, 480)
+        let source = mixer.push_source(Source { name: "tone", layout: .Stereo, rate: SampleRate(rate), lookahead: 4_800 })
+        let track = mixer.push_track(Track { name: "track", layout: .Stereo })
+        mixer.route(source, track, Route {})?
+        let written: u64 = 0
+        let worst: f64 = 0.0
+        for block in 0..10 {
+            // Uneven chunks, always enough ahead for the converter.
+            while written < (block + 2) * rate.to_u64() / 100 {
+                let tone: Vec<f32> = []
+                for i in written..written + 77 {
+                    let x = std.f64.sin(std.f64.TAU * hz * i.to_f64() / rate.to_f64()).to_f32()
+                    tone.push(x)
+                    tone.push(-x)
+                }
+                assert mixer.write(source, tone)? == 77
+                written += 77
+            }
+            mixer.mix()
+            if block == 0 { continue }
+            let out = mixer.block(track)?
+            for i in 0..480 {
+                let x = std.f64.sin(std.f64.TAU * hz * (block * 480 + i).to_f64() / 48_000.0)
+                worst = std.f64.max(worst, (out[i * 2].to_f64() - x).abs())
+                worst = std.f64.max(worst, (out[i * 2 + 1].to_f64() + x).abs())
+            }
+        }
+        assert worst < 0.001
+        assert mixer.stats(source) is .Some(stats) && stats.starved == 0 && stats.late == 0
+    }
+}
+
+/// A source kept the slow and obvious way: every frame of the timeline it was heard at.
+priv struct Oracle {
+    priv id: SourceId
+    priv layout: Layout
+    priv channels: u64
+    priv lookahead: u64
+    priv next: u64
+    /// By sample, `channels` to a frame.
+    priv heard: Vec<f32>
+    priv starved: u64 = 0
+    priv late: u64 = 0
+}
+
+@derive(Copy)
+priv struct OracleRoute {
+    priv route: Route
+    priv applied: Tap
+}
+
+priv fn Oracle.at(oracle: Oracle, frame: u64, delay: u64, channel: u64) -> f32 {
+    if delay > frame { return 0.0 }
+    oracle.heard[(frame - delay) * oracle.channels + channel]
+}
+
+priv fn expected_tap(route: Route) -> Tap {
+    let sign: f32 = match (route.muted, route.polarity) {
+        (true, _) => 0.0
+        (false, .Normal) => 1.0
+        (false, .Inverted) => -1.0
+    }
+    Tap { gain: sign * route.gain.linear(), delay: route.delay.to_u64() }
+}
+
+priv fn any_route(mut t: std.Tape) -> Route {
+    Route {
+        gain: Gain.from_linear(t.pick(17).to_f32() / 8.0) ?? Gain.UNITY
+        muted: t.pick(4) == 0
+        polarity: if t.bool() { .Normal } else { .Inverted }
+        delay: FrameCount(t.pick(33).to_u32())
+    }
+}
+
+test "any mix of sources, routes, gaps and stalls matches adding it up sample by sample" (seed: u64, mut t: std.Tape) {
+    let layouts: [Layout; 4] = [.Mono, .Stereo, .Surround51, .Discrete(ChannelCount(3))]
+    let block = t.uint_span(1, 12)
+    let horizon: u64 = 2_000
+    let mixer = Mixer.new(RATE, BlockSize(block.to_u32()))
+    let sources: Vec<Oracle> = []
+    for _ in 0..t.uint_span(1, 3) {
+        let layout = layouts[t.pick(4)]
+        let lookahead = t.pick(20)
+        let channels = layout.channels().to_u64()
+        let id = mixer.push_source(source_of(layout, FrameCount(lookahead.to_u32())))
+        sources.push(Oracle { id, layout, channels, lookahead, next: 0, heard: Vec.filled(horizon * channels, 0.0) })
+    }
+    let track_layouts = [layouts[t.pick(4)] for _ in 0..t.uint_span(1, 3)]
+    let tracks = [mixer.push_track(Track { name: "", layout }) for layout in track_layouts]
+    // Makes every source remember as far back as `any_route` can ask.
+    let spare = mixer.push_track(Track { name: "spare", layout: .Mono })
+    for source in sources { mixer.route(source.id, spare, Route { delay: 32 })? }
+    let routes: Map<(u64, u64), OracleRoute> = Map.new()
+    let count: u64 = 0
+    for _ in 0..t.uint_span(1, 60) {
+        let s = t.pick(sources.len())
+        let position = mixer.position()
+        match t.pick(6) {
+            0 => {
+                let r = t.pick(tracks.len())
+                let route = any_route(mut t)
+                mixer.route(sources[s].id, tracks[r], route)?
+                let applied = if routes.lookup((s, r)) is .Some(old) { old.applied } else { Tap { gain: 0.0, delay: route.delay.to_u64() } }
+                routes.insert((s, r), OracleRoute { route, applied })
+            }
+            1 => {
+                let r = t.pick(tracks.len())
+                assert mixer.unroute(sources[s].id, tracks[r]) == routes.remove((s, r)).is_some()
+            }
+            2 => {
+                let at = std.num.max(position + t.pick(30), 10) - 10
+                mixer.start_at(sources[s].id, at)?
+                sources[s].next = at
+                for i in std.num.max(at, position) * sources[s].channels..sources[s].heard.len() { sources[s].heard[i] = 0.0 }
+            }
+            3 => {
+                mixer.mix()
+                for source in mut sources {
+                    for frame in position..position + block { if frame >= source.next { source.starved += 1 } }
+                    assert mixer.stats(source.id) is .Some(stats)
+                        && (stats.starved, stats.late) == (source.starved, source.late)
+                }
+                for r in 0..tracks.len() {
+                    let outputs = track_layouts[r].channels().to_u64()
+                    let expected: Vec<f32> = Vec.filled(block * outputs, 0.0)
+                    for from in 0..sources.len() {
+                        let .Some(state) = routes.lookup((from, r)) else { continue }
+                        let to = expected_tap(state.route)
+                        for i in 0..block {
+                            let u = (i + 1).to_f32() / block.to_f32()
+                            for c in 0..sources[from].channels {
+                                let old = sources[from].at(position + i, state.applied.delay, c) * state.applied.gain
+                                let new = sources[from].at(position + i, to.delay, c) * to.gain
+                                for o in 0..outputs {
+                                    expected[i * outputs + o] += fold(sources[from].layout, c, track_layouts[r], o) * (old * (1.0 - u) + new * u)
+                                }
+                            }
+                        }
+                        routes.insert((from, r), OracleRoute { route: state.route, applied: to })
+                    }
+                    let actual = mixer.block(tracks[r])?
+                    for i in 0..expected.len() { assert (actual[i] - expected[i]).abs() < 0.0001 }
+                }
+            }
+            _ => {
+                let frames = t.pick(25)
+                let samples = [((count + i) * 37 % 1_009 + 1).to_f32() / 256.0 for i in 0..frames * sources[s].channels]
+                count += samples.len()
+                let end = position + block + sources[s].lookahead
+                let room = if sources[s].next < end { end - sources[s].next } else { 0 }
+                let taken = std.num.min(frames, room)
+                assert mixer.write(sources[s].id, samples)? == taken
+                for i in 0..taken {
+                    let frame = sources[s].next + i
+                    if frame < position { sources[s].late += 1; continue }
+                    for c in 0..sources[s].channels {
+                        sources[s].heard[frame * sources[s].channels + c] = samples[i * sources[s].channels + c]
+                    }
+                }
+                sources[s].next += taken
+            }
+        }
+    }
+}
+
+test "a selection adds up mixed layouts and refuses a removed track" {
+    let mixer = Mixer.new(RATE, 4)
+    let voice = mixer.push_track(Track { name: "voice", layout: .Mono })
+    let game = mixer.push_track(Track { name: "game", layout: .Surround71 })
+    let interface = mixer.push_track(Track { name: "interface", layout: .Discrete(ChannelCount(32)) })
+    let selection = Selection.empty()
+    assert mixer.channels(selection)? == 0
+    selection.insert(voice)
+    selection.insert(interface)
+    assert mixer.channels(selection)? == 33
+    selection.insert(game)
+    assert mixer.channels(selection)? == 41
+    mixer.remove_track(game)?
+    assert (try mixer.channels(selection)) is .Err(.UnknownTrack)
+}
+
+test "a selection behaves as a set, whatever the edit order" (seed: u64, mut t: std.Tape) {
+    let mixer = Mixer.new(RATE, 1)
+    let ids = [mixer.push_track(Track { name: "", layout: .Mono }) for _ in 0..12]
+    let selection = Selection.empty()
+    let expected: Vec<bool> = Vec.filled(ids.len(), false)
+    for _ in 0..t.uint_span(1, 60) {
+        let i = t.pick(ids.len())
+        if t.bool() {
+            assert selection.insert(ids[i]) == !expected[i]
+            expected[i] = true
+        } else {
+            assert selection.remove(ids[i]) == expected[i]
+            expected[i] = false
+        }
+    }
+    let members: Vec<TrackId> = []
+    for i in 0..ids.len() {
+        assert selection.contains(ids[i]) == expected[i]
+        if expected[i] { members.push(ids[i]) }
+    }
+    members.sort()
+    assert selection.tracks() == members.view_of()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_without_allocating(
+    mut mixer: Mixer,
+    mut meter: Meter,
+    mut writer: Ring.Writer,
+    mut reader: Ring.Reader,
+    sources: [SourceId],
+    track: TrackId,
+    samples: [f32],
+) -> bool fails { Error } {
+    for _ in 0..50 {
+        let _ = writer.write(samples)?
+        let _ = mixer.pull(sources[0], mut reader)?
+        let _ = mixer.write(sources[1], samples)?
+        mixer.mix()
+        meter.push(mixer.block(track)?)?
+    }
+    meter.loudness().momentary.is_some()
+}
+
+test "capturing, mixing and metering never touch the heap" {
+    let mixer = Mixer.new(RATE, 480)
+    let camera = mixer.push_source(source_of(.Stereo, 960))
+    let music = mixer.push_source(Source { name: "music", layout: .Stereo, rate: SampleRate(44_100), lookahead: 960 })
+    let track = mixer.push_track(Track { name: "stream", layout: .Surround51 })
+    mixer.route(camera, track, Route { delay: 700 })?
+    mixer.route(music, track, Route { gain: Gain.from_db(-6.0)? })?
+    let meter = Meter.new(.Surround51, RATE)
+    let (writer, reader) = Ring.new(ChannelCount(2), FrameCount(2_048))
+    let samples = [std.f64.sin(i.to_f64() * 0.05).to_f32() for i in 0..960]
+    let heard = try run_without_allocating(mut mixer, mut meter, mut writer, mut reader, [camera, music], track, samples)
+    writer.close()
+    reader.close()
+    assert heard is .Ok(true)
+}

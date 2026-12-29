@@ -1,0 +1,142 @@
+/// Carries samples from a capture callback to the mixing thread. Neither side ever waits, takes a
+/// lock or allocates.
+namespace bloodstream.audio
+
+/// One writer and one reader over a fixed number of frames.
+///
+/// Frames that do not fit are lost, and everything after them comes out that much too early. So call
+/// [[Ring.Reader.recover]] before every [[Mixer.pull]], and when it answers true, place the source
+/// anew with [[Mixer.start_at]] first.
+pub struct Ring {
+    /// `f32` bits.
+    priv samples: Vec<Atomic<u32>>
+    priv channels: u64
+    /// Frames, a power of two.
+    priv capacity: u64
+    /// Frames ever stored. Only the writer moves it, with `Release` after the samples.
+    priv written: std.sync.CachePadded<Atomic<u64>>
+    /// Frames ever freed. Only the reader moves it, with `Release` once done with the samples.
+    priv read: std.sync.CachePadded<Atomic<u64>>
+    /// Only the writer moves it, with `Release` after `written`: whoever sees a loss also sees every
+    /// frame from before it.
+    priv lost: Atomic<u64>
+}
+
+pub linear struct Ring.Writer {
+    priv ring: Shared<Ring>
+}
+
+pub linear struct Ring.Reader {
+    priv ring: Shared<Ring>
+    /// What `lost` was at the last recovery.
+    priv recovered: u64
+}
+
+/// Holds at least `frames` frames: the longest the reader may fall behind without losing any.
+pub fn Ring.new(channels: ChannelCount, frames: FrameCount) -> (Ring.Writer, Ring.Reader) {
+    let capacity = power_of_two(frames.to_u64())
+    let shared = Shared.new(Ring {
+        samples: [Atomic.new(0u32) for _ in 0..capacity * channels.to_u64()],
+        channels: channels.to_u64(),
+        capacity,
+        written: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read: std.sync.CachePadded.new(Atomic.new(0u64)),
+        lost: Atomic.new(0u64),
+    })
+    let reader = Ring.Reader { ring: shared.share(), recovered: 0 }
+    (Ring.Writer { ring: move shared }, move reader)
+}
+
+/// The smallest power of two holding `frames`.
+priv fn power_of_two(frames: u64) -> u64 {
+    let capacity: u64 = 1
+    while capacity < frames { capacity *= 2 }
+    capacity
+}
+
+/// Stores interleaved frames, answering how many fit. The rest are lost.
+pub fn Ring.Writer.write(mut writer: Ring.Writer, samples: [f32]) -> u64 fails { Error } {
+    let frames = whole_frames(samples.len(), writer.ring.with { ring => ring.channels })?
+    writer.ring.with { ring => ring.store(samples, frames) }
+}
+
+priv fn Ring.store(ring: Ring, samples: [f32], frames: u64) -> u64 {
+    let written = ring.written.value.load(.Relaxed)
+    let space = ring.capacity - (written - ring.read.value.load(.Acquire))
+    let kept = std.num.min(frames, space)
+    for i in 0..kept {
+        let at = ring.slot(written + i)
+        for c in 0..ring.channels {
+            ring.samples[at + c].store(samples[i * ring.channels + c].to_bits(), .Relaxed)
+        }
+    }
+    if kept > 0 { ring.written.value.store(written + kept, .Release) }
+    if kept < frames { ring.lost.store(ring.lost.load(.Relaxed) + (frames - kept), .Release) }
+    kept
+}
+
+/// Index of the first sample of `frame`.
+@inline
+priv fn Ring.slot(ring: Ring, frame: u64) -> u64 { (frame & (ring.capacity - 1)) * ring.channels }
+
+pub fn Ring.Writer.close(move writer: Ring.Writer) {
+    let Ring.Writer { ring } = move writer
+    ring.release()
+}
+
+pub fn Ring.Reader.channels(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.channels } }
+
+/// Frames ready to read.
+pub fn Ring.Reader.len(reader: Ring.Reader) -> u64 {
+    reader.ring.with { ring => ring.written.value.load(.Acquire) - ring.read.value.load(.Relaxed) }
+}
+
+/// Frames that did not fit, ever.
+pub fn Ring.Reader.lost(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.lost.load(.Acquire) } }
+
+/// Answers whether frames were lost since the last call, and if so empties the ring, so that the
+/// next frame read follows the loss.
+pub fn Ring.Reader.recover(mut reader: Ring.Reader) -> bool {
+    // A loss after this load is left for the next call, even if it happens before the ring is empty.
+    let lost = reader.lost()
+    if lost == reader.recovered { return false }
+    reader.recovered = lost
+    let _ = reader.advance(reader.len())
+    true
+}
+
+/// Copies the oldest frames into `out` without freeing them, answering how many whole frames it
+/// copied.
+pub fn Ring.Reader.peek(reader: Ring.Reader, mut out: [f32]) -> u64 {
+    reader.ring.with { ring =>
+        let read = ring.read.value.load(.Relaxed)
+        let ready = ring.written.value.load(.Acquire) - read
+        let frames = std.num.min(ready, out.len() / ring.channels)
+        for i in 0..frames {
+            let at = ring.slot(read + i)
+            for c in 0..ring.channels {
+                out[i * ring.channels + c] = std.f32.from_bits(ring.samples[at + c].load(.Relaxed))
+            }
+        }
+        frames
+    }
+}
+
+/// Frees the oldest frames, at most those that are ready. Answers how many it freed.
+pub fn Ring.Reader.advance(mut reader: Ring.Reader, frames: u64) -> u64 {
+    let freed = std.num.min(frames, reader.len())
+    reader.ring.with { ring =>
+        ring.read.value.store(ring.read.value.load(.Relaxed) + freed, .Release)
+    }
+    freed
+}
+
+pub fn Ring.Reader.close(move reader: Ring.Reader) {
+    let Ring.Reader { ring, recovered: _ } = move reader
+    ring.release()
+}
+
+priv fn whole_frames(samples: u64, channels: u64) -> u64 fails { Error } {
+    if samples % channels != 0 { fail Error.PartialFrame }
+    samples / channels
+}

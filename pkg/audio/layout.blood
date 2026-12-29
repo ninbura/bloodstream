@@ -1,0 +1,83 @@
+/// Sample formats: rates, channel layouts, and how one layout folds into another. Samples are `f32`
+/// and interleaved everywhere, and a frame is one sample per channel.
+namespace bloodstream.audio
+
+pub type ChannelCount = u32 where self >= 1 && self <= 1_024
+
+/// Hertz.
+pub type SampleRate = u32 where self >= 8_000 && self <= 768_000
+
+/// A length in frames, about 21 seconds at most at 48 kHz.
+pub type FrameCount = u32 where self <= 1_048_576
+
+/// Channel order is that of WAV and FFmpeg.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    Mono
+    /// Left, right.
+    Stereo
+    /// Left, right, center, LFE, left surround, right surround.
+    Surround51
+    /// Left, right, center, LFE, left back, right back, left side, right side.
+    Surround71
+    /// Channels with no speaker positions, passed through untouched.
+    Discrete { count: ChannelCount }
+}
+
+pub fn Layout.channels(layout: Layout) -> u32 {
+    match layout {
+        .Mono => 1
+        .Stereo => 2
+        .Surround51 => 6
+        .Surround71 => 8
+        .Discrete(count) => count
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Speaker { Left, Right, Center, Lfe, LeftBack, RightBack, LeftSide, RightSide }
+
+/// `None` for a mono or discrete channel, which names no speaker.
+priv fn speaker(layout: Layout, channel: u64) -> Option<Speaker> {
+    let speakers: [Speaker; 8] = [.Left, .Right, .Center, .Lfe, .LeftBack, .RightBack, .LeftSide, .RightSide]
+    match layout {
+        .Mono | .Discrete => .None
+        .Stereo | .Surround71 => .Some(speakers[channel])
+        .Surround51 => .Some(speakers[if channel < 4 { channel } else { channel + 2 }])
+    }
+}
+
+priv const MINUS_3_DB: f32 = 0.70710678
+
+/// How much of `input` in `from` reaches `output` in `to`. Speakers `to` lacks fold into their
+/// neighbours as in ITU-R BS.775, and LFE is dropped. Mono fills both stereo channels, or the
+/// center when there is one. To or from a discrete layout, channel N feeds channel N.
+priv fn fold(from: Layout, input: u64, to: Layout, output: u64) -> f32 {
+    let same: f32 = if input == output { 1.0 } else { 0.0 }
+    if from == to || from is .Discrete || to is .Discrete { return same }
+    let .Some(target) = speaker(to, output) else {
+        return 0.5 * (fold(from, input, .Stereo, 0) + fold(from, input, .Stereo, 1))
+    }
+    let .Some(source) = speaker(from, input) else {
+        let heard = if to is .Stereo { true } else { target is .Center }
+        return if heard { 1.0 } else { 0.0 }
+    }
+    if source == target { return 1.0 }
+    match (to, source, target) {
+        (.Stereo, .Center, _) => MINUS_3_DB
+        (.Stereo, .LeftBack | .LeftSide, .Left) => MINUS_3_DB
+        (.Stereo, .RightBack | .RightSide, .Right) => MINUS_3_DB
+        (.Surround51, .LeftBack, .LeftSide) => MINUS_3_DB
+        (.Surround51, .RightBack, .RightSide) => MINUS_3_DB
+        _ => 0.0
+    }
+}
+
+/// BS.1770-4 weight of a channel's energy in the loudness sum.
+priv fn loudness_weight(layout: Layout, channel: u64) -> f64 {
+    match speaker(layout, channel) {
+        .Some(.Lfe) => 0.0
+        .Some(.LeftSide | .RightSide) => 1.41
+        .Some(.Left | .Right | .Center | .LeftBack | .RightBack) | .None => 1.0
+    }
+}

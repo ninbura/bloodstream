@@ -1,0 +1,232 @@
+/// Level and loudness meters for interleaved blocks at any layout and rate.
+namespace bloodstream.audio
+
+/// The loudest a channel got, as linear amplitude: 1 is full scale.
+@derive(Copy, Eq, Show)
+pub struct Peak {
+    /// Largest sample.
+    pub sample: f32 = 0.0
+    /// Largest value of the waveform between samples too, found by 4x oversampling as in BS.1770-4.
+    /// Never below `sample`.
+    pub between: f32 = 0.0
+}
+
+/// BS.1770-4 and EBU R 128 loudness in LUFS. Each is `None` until enough audio has been measured,
+/// and while that audio is silent.
+@derive(Copy, Eq, Show)
+pub struct Loudness {
+    /// The last 400 ms.
+    pub momentary: Option<f32>
+    /// The last 3 s.
+    pub short_term: Option<f32>
+    /// Everything since the last reset, gated so that pauses do not count.
+    pub integrated: Option<f32>
+}
+
+/// Taps of each 4x interpolation filter.
+priv const TAPS: u64 = 12
+
+priv struct Meter.Channel {
+    priv shelf: audio.KWeightBiquad
+    priv high_pass: audio.KWeightBiquad
+    priv weight: f64
+    /// The last `TAPS` samples, stored twice so that they always lie in one run.
+    priv recent: [f64; 24]
+    /// Summed over the unfinished step.
+    priv energy: f64 = 0.0
+}
+
+/// 100 ms steps in the 3 s window.
+priv const STEPS: u64 = 30
+
+/// Steps in the 400 ms window.
+priv const MOMENTARY_STEPS: u64 = 4
+
+/// Gating blocks between -70 and +50 LUFS, 0.1 LU per bin. Bins keep their energy, so binning only
+/// decides which blocks the relative gate drops, to within 0.1 LU.
+priv const BINS: u64 = 1_200
+
+@derive(Copy)
+priv struct Meter.Bin {
+    priv blocks: u64 = 0
+    priv energy: f64 = 0.0
+}
+
+/// Measures one stream. `push` never allocates, and memory use does not grow with time.
+///
+/// Loudness is within 0.05 LU from 16 kHz up. Below that the weighting filter runs out of bandwidth,
+/// and a 1 kHz tone at 8 kHz reads 0.2 LU low.
+pub struct Meter {
+    priv channels: Vec<Meter.Channel>
+    priv peaks: Vec<Peak>
+    /// Where the next sample goes in every channel's `recent`.
+    priv cursor: u64 = 0
+    /// Frames in a 100 ms step.
+    priv step_frames: u64
+    /// Frames in the unfinished step.
+    priv frames: u64 = 0
+    /// Mean energy of the last `STEPS` steps, by step number.
+    priv steps: [f64; 30]
+    priv step_count: u64 = 0
+    priv bins: Vec<Meter.Bin>
+}
+
+pub fn Meter.new(layout: Layout, rate: SampleRate) -> Meter {
+    let count = layout.channels().to_u64()
+    let shelf = audio.k_weight_stage1(rate)
+    let high_pass = audio.k_weight_stage2(rate)
+    Meter {
+        channels: [
+            Meter.Channel { shelf, high_pass, weight: loudness_weight(layout, c), recent: [0.0; 24] }
+            for c in 0..count
+        ],
+        peaks: Vec.filled(count, Peak {}),
+        step_frames: (rate / 10).to_u64(),
+        steps: [0.0; 30],
+        bins: Vec.filled(BINS, Meter.Bin {}),
+    }
+}
+
+/// Starts a new measurement, as if nothing had been heard.
+pub fn Meter.reset(mut meter: Meter) {
+    for channel in mut meter.channels {
+        rest(mut channel.shelf)
+        rest(mut channel.high_pass)
+        channel.recent = [0.0; 24]
+        channel.energy = 0.0
+    }
+    meter.clear_peaks()
+    meter.frames = 0
+    meter.step_count = 0
+    for bin in mut meter.bins { bin = Meter.Bin {} }
+}
+
+priv fn rest(mut filter: audio.KWeightBiquad) {
+    filter.z1 = 0.0
+    filter.z2 = 0.0
+}
+
+/// Measures interleaved frames. Samples that are not finite count as silence.
+pub fn Meter.push(mut meter: Meter, samples: [f32]) fails { Error } {
+    let count = meter.channels.len()
+    let frames = whole_frames(samples.len(), count)?
+    let done: u64 = 0
+    while done < frames {
+        let run = std.num.min(frames - done, meter.step_frames - meter.frames)
+        for c in 0..count { meter.measure(c, samples[done * count..(done + run) * count]) }
+        meter.cursor = (meter.cursor + run) % TAPS
+        meter.frames += run
+        done += run
+        if meter.frames == meter.step_frames { meter.end_step() }
+    }
+}
+
+priv fn Meter.measure(mut meter: Meter, c: u64, samples: [f32]) {
+    let count = meter.channels.len()
+    let cursor = meter.cursor
+    let peak = meter.peaks[c]
+    for i in 0..samples.len() / count {
+        let raw = samples[i * count + c]
+        let x: f64 = if std.f32.is_finite(raw) { raw.to_f64() } else { 0.0 }
+        let weighted = meter.channels[c].high_pass.step(meter.channels[c].shelf.step(x))
+        meter.channels[c].energy += weighted * weighted
+        meter.channels[c].recent[cursor] = x
+        meter.channels[c].recent[cursor + TAPS] = x
+        cursor = if cursor + 1 == TAPS { 0 } else { cursor + 1 }
+        let level = x.abs().to_f32()
+        peak.sample = std.f32.max(peak.sample, level)
+        let between = std.f32.max(level, interpolated_peak(meter.channels[c].recent, cursor))
+        peak.between = std.f32.max(peak.between, between)
+    }
+    meter.peaks[c] = peak
+}
+
+/// Largest of the three values between the middle samples of the run of `TAPS` starting at `oldest`.
+priv fn interpolated_peak(recent: [f64; 24], oldest: u64) -> f32 {
+    let first: f64 = 0.0
+    let second: f64 = 0.0
+    let third: f64 = 0.0
+    for k in 0..TAPS {
+        let x = recent[oldest + TAPS - 1 - k]
+        first += x * audio.TP_FIR_P1[k]
+        second += x * audio.TP_FIR_P2[k]
+        third += x * audio.TP_FIR_P3[k]
+    }
+    std.f64.max(first.abs(), std.f64.max(second.abs(), third.abs())).to_f32()
+}
+
+priv fn Meter.end_step(mut meter: Meter) {
+    let energy: f64 = 0.0
+    for channel in mut meter.channels {
+        energy += channel.weight * channel.energy
+        channel.energy = 0.0
+        settle(mut channel.shelf)
+        settle(mut channel.high_pass)
+    }
+    meter.steps[meter.step_count % STEPS] = energy / meter.step_frames.to_f64()
+    meter.step_count += 1
+    meter.frames = 0
+    if meter.recent_energy(MOMENTARY_STEPS) is .Some(energy) && lufs(energy) is .Some(level) && level > -70.0 {
+        let bin = std.num.min(((level + 70.0) * 10.0).to_u64(), BINS - 1)
+        meter.bins[bin].blocks += 1
+        meter.bins[bin].energy += energy
+    }
+}
+
+/// Drops a filter's inaudible tail before it decays into subnormal numbers, which some processors
+/// compute very slowly.
+priv fn settle(mut filter: audio.KWeightBiquad) {
+    if filter.z1.abs() < 1.0e-30 && filter.z2.abs() < 1.0e-30 { rest(mut filter) }
+}
+
+/// Mean energy of the last `count` steps, once there are that many.
+priv fn Meter.recent_energy(meter: Meter, count: u64) -> Option<f64> {
+    if meter.step_count < count { return .None }
+    let sum: f64 = 0.0
+    for age in 1..=count { sum += meter.steps[(meter.step_count - age) % STEPS] }
+    .Some(sum / count.to_f64())
+}
+
+/// `None` below about -120 LUFS.
+priv fn lufs(energy: f64) -> Option<f64> {
+    if energy < 1.0e-12 { .None } else { .Some(-0.691 + 10.0 * std.f64.log10(energy)) }
+}
+
+/// Mean energy of the gated blocks in bins at or above `from`.
+priv fn Meter.gated_energy(meter: Meter, from: f64) -> Option<f64> {
+    let blocks: u64 = 0
+    let energy: f64 = 0.0
+    for bin in meter.bins {
+        if bin.blocks > 0 && bin.energy / bin.blocks.to_f64() > from {
+            blocks += bin.blocks
+            energy += bin.energy
+        }
+    }
+    if blocks == 0 { .None } else { .Some(energy / blocks.to_f64()) }
+}
+
+priv fn Meter.integrated(meter: Meter) -> Option<f32> {
+    let ungated = meter.gated_energy(0.0)?
+    // 10 LU below the mean of everything above -70 LUFS.
+    .Some(lufs(meter.gated_energy(ungated * 0.1)?)?.to_f32())
+}
+
+priv fn Meter.window(meter: Meter, steps: u64) -> Option<f32> {
+    .Some(lufs(meter.recent_energy(steps)?)?.to_f32())
+}
+
+/// Updated every 100 ms of audio.
+pub fn Meter.loudness(meter: Meter) -> Loudness {
+    Loudness {
+        momentary: meter.window(MOMENTARY_STEPS),
+        short_term: meter.window(STEPS),
+        integrated: meter.integrated(),
+    }
+}
+
+/// Per channel, since the last `clear_peaks` or `reset`.
+pub fn Meter.peaks(meter: Meter) -> [Peak] { meter.peaks.view_of() }
+
+pub fn Meter.clear_peaks(mut meter: Meter) {
+    for peak in mut meter.peaks { peak = Peak {} }
+}

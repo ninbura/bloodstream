@@ -1,0 +1,30 @@
+namespace bloodstream.audio
+
+/// The tracks one output carries: ascending, without repeats.
+@derive(Eq, Show)
+pub struct Selection {
+    priv tracks: Vec<TrackId>
+}
+
+pub fn Selection.empty() -> Selection { Selection { tracks: [] } }
+
+/// Returns whether `track` was newly added.
+pub fn Selection.insert(mut selection: Selection, track: TrackId) -> bool {
+    if selection.contains(track) { return false }
+    selection.tracks.push(track)
+    selection.tracks.sort()
+    true
+}
+
+/// Returns whether `track` was present.
+pub fn Selection.remove(mut selection: Selection, track: TrackId) -> bool {
+    let before = selection.tracks.len()
+    selection.tracks.retain { id => id != track }
+    selection.tracks.len() < before
+}
+
+pub fn Selection.contains(selection: Selection, track: TrackId) -> bool {
+    (try selection.tracks.binary_search(track)).is_ok()
+}
+
+pub fn Selection.tracks(selection: Selection) -> [TrackId] { selection.tracks.view_of() }

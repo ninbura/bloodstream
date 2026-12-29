@@ -1,0 +1,27 @@
+namespace bloodstream.audio
+
+/// A finite linear amplitude factor in `0..=MAX_LINEAR`.
+@derive(Copy, Eq, Show)
+pub struct Gain {
+    priv linear: f32
+}
+
+/// About +36 dB.
+pub const Gain.MAX_LINEAR: f32 = 64.0
+
+pub const Gain.UNITY: Gain = Gain { linear: 1.0 }
+
+pub const Gain.SILENCE: Gain = Gain { linear: 0.0 }
+
+pub fn Gain.from_linear(linear: f32) -> Gain fails { Error } {
+    if !(linear >= 0.0 && linear <= Gain.MAX_LINEAR) { fail Error.GainOutOfRange }
+    Gain { linear }
+}
+
+/// Negative infinity is silence.
+pub fn Gain.from_db(db: f32) -> Gain fails { Error } {
+    if db == std.f32.NEG_INFINITY { return Gain.SILENCE }
+    Gain.from_linear(std.f64.pow(10.0, db.to_f64() / 20.0).to_f32())?
+}
+
+pub fn Gain.linear(gain: Gain) -> f32 { gain.linear }

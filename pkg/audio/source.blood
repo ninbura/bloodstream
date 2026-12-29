@@ -1,0 +1,27 @@
+namespace bloodstream.audio
+
+/// Names one source until it is removed, and nothing after that.
+@derive(Copy, Eq, Hash, Show)
+pub struct SourceId {
+    priv raw: u64
+}
+
+pub struct Source {
+    pub name: str
+    pub layout: Layout
+    /// Converted to the mixer's rate as samples arrive.
+    pub rate: SampleRate
+    /// How far past the next block samples may be written, at the mixer's rate.
+    pub lookahead: FrameCount
+}
+
+/// Counted in frames at the mixer's rate.
+@derive(Copy, Eq, Show)
+pub struct Source.Stats {
+    /// Written and not mixed yet.
+    pub waiting: u64 = 0
+    /// Mixed as silence because nothing had been written.
+    pub starved: u64 = 0
+    /// Dropped because their moment had already been mixed.
+    pub late: u64 = 0
+}
