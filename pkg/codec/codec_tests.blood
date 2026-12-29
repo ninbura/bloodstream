@@ -1,0 +1,16 @@
+namespace bloodstream.codec
+
+test "packet times count frames of video and samples of audio" {
+    let video = Stream.Video(VideoStream {
+        codec: .H264,
+        resolution: bloodstream.feed.Resolution.new(1_920, 1_080)?,
+        color: bloodstream.feed.ColorSpace.BT709,
+        rate: bloodstream.clock.FrameRate.NTSC_59_94,
+        config: [],
+    })
+    let audio = Stream.Audio(AudioStream {
+        codec: .Opus, layout: .Stereo, rate: 48_000, packet_length: 960, priming: 312, config: [],
+    })
+    assert video.timebase()? == bloodstream.clock.Timebase.new(1_001, 60_000)?
+    assert audio.timebase()? == bloodstream.clock.Timebase.new(1, 48_000)?
+}

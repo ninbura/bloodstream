@@ -1,0 +1,147 @@
+/// The C functions in `shim.c`. All of them are private: other packages go through [[Muxer]],
+/// [[AudioEncoder]] and [[Build]].
+namespace bloodstream.ffi.ffmpeg
+
+/// A `struct muxer *`.
+@derive(Copy)
+@repr(transparent)
+priv struct MuxerHandle {
+    priv raw: u64
+}
+
+/// A `struct encoder *`.
+@derive(Copy)
+@repr(transparent)
+priv struct EncoderHandle {
+    priv raw: u64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawVideoTrack {
+    priv codec: u32
+    priv width: u32
+    priv height: u32
+    priv primaries: u32
+    priv transfer: u32
+    priv matrix: u32
+    priv full_range: u32
+    priv rate_num: u32
+    priv rate_den: u32
+    priv padding: u32 = 0
+    priv offset: i64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawAudioTrack {
+    priv codec: u32
+    priv rate: u32
+    priv channels: u32
+    priv packet_length: u32
+    priv priming: u32
+    priv layout: u32
+    priv offset: i64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawPacketInfo {
+    priv pts: i64 = 0
+    priv dts: i64 = 0
+    priv size: u64 = 0
+    priv duration: u32 = 0
+    priv keyframe: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawEncoderInfo {
+    priv packet_length: u32 = 0
+    priv priming: u32 = 0
+    priv config_size: u64 = 0
+}
+
+/// FFmpeg. Handles are independent, so different threads may use different ones at once.
+pub shareable extern service Sys {
+    priv fn error_text(code: i32, mut out: [u8]) -> u64 = "bloodstream_ffmpeg_error_text"
+    priv fn build_text(which: u32, mut out: [u8]) -> u64 = "bloodstream_ffmpeg_build_text"
+
+    priv fn muxer_new(container: u32) -> Option<MuxerHandle> = "bloodstream_ffmpeg_muxer_new"
+    priv fn muxer_push_video(muxer: MuxerHandle, track: RawVideoTrack, config: [u8], name: [u8]) -> i32 = "bloodstream_ffmpeg_muxer_push_video"
+    priv fn muxer_push_audio(muxer: MuxerHandle, track: RawAudioTrack, config: [u8], name: [u8]) -> i32 = "bloodstream_ffmpeg_muxer_push_audio"
+    priv fn muxer_start(muxer: MuxerHandle, path: [u8], has_video: u32) -> i32 = "bloodstream_ffmpeg_muxer_start"
+    priv fn muxer_write(muxer: MuxerHandle, track: u32, info: RawPacketInfo, bytes: [u8]) -> i32 = "bloodstream_ffmpeg_muxer_write"
+    priv fn muxer_finish(muxer: MuxerHandle) -> i32 = "bloodstream_ffmpeg_muxer_finish"
+    priv fn muxer_free(muxer: MuxerHandle) = "bloodstream_ffmpeg_muxer_free"
+
+    priv fn encoder_new() -> Option<EncoderHandle> = "bloodstream_ffmpeg_encoder_new"
+    priv fn encoder_open(
+        encoder: EncoderHandle,
+        codec: u32,
+        rate: u32,
+        layout: u32,
+        channels: u32,
+        bit_rate: u32,
+        mut info: RawEncoderInfo,
+    ) -> i32 = "bloodstream_ffmpeg_encoder_open"
+    priv fn encoder_config(encoder: EncoderHandle, mut out: [u8]) -> i32 = "bloodstream_ffmpeg_encoder_config"
+    priv fn encoder_send(encoder: EncoderHandle, samples: [f32], pts: i64) -> i32 = "bloodstream_ffmpeg_encoder_send"
+    priv fn encoder_receive(encoder: EncoderHandle, mut info: RawPacketInfo) -> i32 = "bloodstream_ffmpeg_encoder_receive"
+    priv fn encoder_read(encoder: EncoderHandle, mut out: [u8]) -> i32 = "bloodstream_ffmpeg_encoder_read"
+    priv fn encoder_free(encoder: EncoderHandle) = "bloodstream_ffmpeg_encoder_free"
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The container cannot hold this codec.
+    UnsupportedCodec
+    /// There is a file at the path already. It was not touched.
+    AlreadyExists
+    /// A muxer without tracks.
+    NoTracks
+    /// The track belongs to a muxer with more tracks.
+    UnknownTrack
+    /// A packet is decoded no later than the one before it, or after it is shown.
+    OutOfOrder
+    /// The samples end partway through a frame.
+    PartialFrame
+    /// A time is too far out: over 100 days from the file's zero, or an encoder's `start` past
+    /// `AudioEncoder.MAX_START`.
+    TimeOverflow
+    /// FFmpeg could not allocate memory.
+    OutOfMemory
+    /// Everything else, in FFmpeg's words. `code` is a negated `errno` or one of its own.
+    Native { code: i32, message: str }
+}
+
+priv const ALREADY_EXISTS: i32 = -std.os.EEXIST
+priv const OUT_OF_MEMORY: i32 = -std.os.ENOMEM
+
+/// Fails with FFmpeg's explanation when `code` is negative. Call it right after the call it checks.
+priv fn check(code: i32) needs { Sys } fails { Error } {
+    if code >= 0 { return }
+    if code == ALREADY_EXISTS { fail Error.AlreadyExists }
+    if code == OUT_OF_MEMORY { fail Error.OutOfMemory }
+    let text: Vec<u8> = Vec.filled(640, 0)
+    let length = Sys.error_text(code, mut text)
+    fail Error.Native { code, message: std.text.from_utf8_lossy(text[..length]) }
+}
+
+priv fn layout_tag(layout: bloodstream.audio.Layout) -> u32 {
+    match layout {
+        .Mono => 0
+        .Stereo => 1
+        .Surround51 => 2
+        .Surround71 => 3
+        .Discrete => 4
+    }
+}
+
+priv fn audio_codec_tag(codec: bloodstream.codec.AudioCodec) -> u32 {
+    match codec {
+        .Aac => 0
+        .Opus => 1
+        .Flac => 2
+    }
+}

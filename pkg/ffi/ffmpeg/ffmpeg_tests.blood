@@ -1,0 +1,438 @@
+/// Files are judged by the `ffmpeg` and `ffprobe` programs, which must be installed.
+namespace bloodstream.ffi.ffmpeg
+
+priv const GOP: u64 = 15
+
+priv const ZERO: bloodstream.clock.Pts = bloodstream.clock.Pts.new(0, bloodstream.clock.Timebase.NANOS)
+
+priv fn pattern_track(framing: Framing) -> Track fails { bloodstream.feed.Error } {
+    let stream = bloodstream.codec.Stream.Video(bloodstream.codec.VideoStream {
+        codec: .H264,
+        resolution: bloodstream.feed.Resolution.new(PATTERN_WIDTH, PATTERN_HEIGHT)?,
+        color: bloodstream.feed.ColorSpace.BT709,
+        rate: bloodstream.clock.FrameRate.NTSC_29_97,
+        config: pattern_config(framing),
+    })
+    Track { name: "Camera", stream }
+}
+
+/// `count` frames of a tone that repeats every `period`. Its peak on each channel is the channel's
+/// number, counted from 1, in tenths of full scale.
+priv fn tones(count: u64, channels: u64, period: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count * channels)
+    for i in 0..count {
+        let wave = std.f32.sin((i % period).to_f32() / period.to_f32() * 6.2831855)
+        for channel in 0..channels { out.push(wave * (channel + 1).to_f32() / 10.0) }
+    }
+    out
+}
+
+/// Runs a program and answers what it printed. Fails when it exits nonzero.
+priv fn output_of(program: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    std.sys.Process.run(command)?.stdout
+}
+
+/// Decodes one track to raw samples or pixels, failing on anything FFmpeg finds wrong with the file.
+priv fn decode(file: str, track: str, format: [str]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let raw = "$file.raw"
+    let args: Vec<str> = ["-v", "error", "-xerror", "-y", "-i", file.clone(), "-map", "0:$track"]
+    for word in format { args.push(word.clone()) }
+    args.push(raw.clone())
+    let _ = output_of("ffmpeg", args)?
+    std.sys.Fs.read(raw)?
+}
+
+priv const PIXELS: [str; 6] = ["-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo"]
+priv const SAMPLES: [str; 4] = ["-c:a", "pcm_f32le", "-f", "f32le"]
+
+priv fn decode_samples(file: str, track: str) -> Vec<f32>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let bytes = decode(file, track, SAMPLES)?
+    [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..bytes.len() / 4]
+}
+
+/// One value per packet of a track, in seconds.
+priv fn packet_times(file: str, track: str) -> Vec<f64>
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let out: Vec<f64> = []
+    let printed = output_of("ffprobe", [
+        "-v", "error", "-select_streams", track.clone(), "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+        file.clone(),
+    ])?
+    for line in printed.lines() {
+        let text = line.replace(",", "")
+        if !text.is_empty() { out.push(std.num.parse_f64(text)?) }
+    }
+    out
+}
+
+priv fn encode_all(
+    coding: Coding,
+    layout: bloodstream.audio.Layout,
+    start: i64,
+    samples: [f32],
+) -> (bloodstream.codec.AudioStream, Vec<bloodstream.codec.Packet>) needs { Sys } fails { Error } {
+    let encoder = AudioEncoder.open(coding, layout, 48_000, start)?
+    let stream = encoder.stream()
+    let packets: Vec<bloodstream.codec.Packet> = []
+    let written = try encoder.write(samples, mut packets)
+    if written is .Err(error) {
+        encoder.abort()
+        fail error.clone()
+    }
+    encoder.finish(mut packets)?
+    (stream, packets)
+}
+
+priv fn write_all(
+    path: str,
+    container: Container,
+    tracks: [Track],
+    origin: bloodstream.clock.Pts,
+    packets: [Vec<bloodstream.codec.Packet>],
+) needs { Sys } fails { Error } {
+    let muxer = Muxer.create(path, container, tracks, origin)?
+    let written = try fill(mut muxer, packets)
+    if written is .Err(error) {
+        muxer.abort()
+        fail error.clone()
+    }
+    muxer.finish()?
+}
+
+/// Writes each track's packets in turn, about as fast as they would come from encoders.
+priv fn fill(
+    mut muxer: Muxer,
+    packets: [Vec<bloodstream.codec.Packet>],
+) needs { Sys } fails { Error } {
+    let ids = muxer.tracks()
+    let longest: u64 = 0
+    for track in packets { longest = std.num.max(longest, track.len()) }
+    for step in 0..longest {
+        for i in 0..packets.len() {
+            let (from, to) = (step * packets[i].len() / longest, (step + 1) * packets[i].len() / longest)
+            for at in from..to { muxer.write(ids[i], packets[i][at])? }
+        }
+    }
+}
+
+test "a file in any container plays back every video frame, in sync with every audio track" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Days into a session, frame 12,000,000 starts exactly on audio sample 19,219,200,000. The
+        // recording and its audio start 10 ms earlier, partway through a frame.
+        let (first_frame, first_sample): (i64, i64) = (12_000_000, 19_219_200_000 - 480)
+        let origin = bloodstream.clock.Pts.new(400_399_990_000_000, bloodstream.clock.Timebase.NANOS)
+        let frames: u64 = 60
+        let heard = tones(96_096, 2, 100)
+        let (aac, aac_packets) = encode_all(.Aac(192_000), .Stereo, first_sample, heard)?
+        for (container, framing) in [
+            (Container.Mp4, Framing.LengthPrefixed),
+            (Container.Mp4, Framing.AnnexB),
+            (Container.Mov, Framing.LengthPrefixed),
+            (Container.Matroska, Framing.LengthPrefixed),
+            (Container.Matroska, Framing.AnnexB),
+        ] {
+            let coding: Coding = if container is .Mov { .Aac(192_000) } else { .Opus(96_000) }
+            let (second, second_packets) = encode_all(coding, .Stereo, first_sample, heard)?
+            let video = [pattern_packet(n, GOP, first_frame, framing) for n in 0..frames]
+            let tracks: Vec<Track> = [
+                pattern_track(framing)?,
+                Track { name: "Desktop", stream: .Audio(aac.clone()) },
+                Track { name: "Microphone", stream: .Audio(second) },
+            ]
+            let file = dir.join("$container-$framing")?
+            write_all(file, container, tracks, origin, [video, aac_packets.clone(), second_packets])?
+
+            let pixels = decode(file, "v:0", PIXELS)?
+            let shown: Vec<u8> = []
+            for n in 0..frames { shown.push_bytes(picture(n)) }
+            assert pixels == shown
+
+            let shown_at = packet_times(file, "v:0")?
+            assert shown_at.len() == frames
+            for n in 0..frames {
+                let want = n.to_f64() * 1_001.0 / 30_000.0
+                assert (shown_at[n] - shown_at[0] - want).abs() < 0.0011
+            }
+            for track in ["a:0", "a:1"] {
+                // The priming before the first real sample is 1,024 samples of AAC or 312 of Opus.
+                let priming: f64 = if track == "a:0" || container is .Mov { 1_024.0 } else { 312.0 }
+                let heard_at = packet_times(file, track)?[0] + priming / 48_000.0
+                assert (heard_at + 0.01 - shown_at[0]).abs() < 0.0015
+                let samples = decode_samples(file, track)?
+                assert samples.len() >= heard.len()
+                // FFmpeg 8 and older decode the priming of AAC in Matroska, before time zero, instead of
+                // skipping it.
+                let lead: u64 = if samples.len() >= heard.len() + 2 * 1_024 { 2 * 1_024 } else { 0 }
+                // Away from the ends. A shift by one sample would change it by 0.006 on average.
+                let error: f64 = 0.0
+                for i in 20_000..160_000 { error += (samples[lead + i] - heard[i]).abs().to_f64() }
+                assert error / 140_000.0 < 0.002
+            }
+            let names = output_of("ffprobe", [
+                "-v", "error", "-show_entries", "stream_tags=title,handler_name", "-of", "csv=p=0",
+                file.clone(),
+            ])?
+            assert names.contains("Camera") && names.contains("Desktop") && names.contains("Microphone")
+        }
+    }
+}
+
+test "FLAC gives back every sample of every layout to 24 bits" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for layout in [
+            bloodstream.audio.Layout.Mono, bloodstream.audio.Layout.Stereo,
+            bloodstream.audio.Layout.Surround51, bloodstream.audio.Layout.Surround71,
+            bloodstream.audio.Layout.Discrete(3), bloodstream.audio.Layout.Discrete(8),
+        ] {
+            let sent = tones(10_001, layout.channels().to_u64(), 77)
+            let (stream, packets) = encode_all(.Flac, layout, 0, sent)?
+            for container in [Container.Mp4, Container.Matroska] {
+                let file = dir.join("$container-${layout.channels()}-${layout is .Discrete(_)}")?
+                let track = Track { name: "", stream: .Audio(stream.clone()) }
+                write_all(file, container, [track], ZERO, [packets.clone()])?
+                let heard = decode_samples(file, "a:0")?
+                assert heard.len() == sent.len()
+                let worst: f32 = 0.0
+                for i in 0..sent.len() { worst = std.num.max(worst, (heard[i] - sent[i]).abs()) }
+                // One step of 24 bits.
+                assert worst <= 0.00000012
+            }
+        }
+    }
+}
+
+test "AAC and Opus keep every channel in its place" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (coding, layout) in [
+            (Coding.Aac(96_000), bloodstream.audio.Layout.Mono),
+            (Coding.Aac(640_000), bloodstream.audio.Layout.Surround51),
+            (Coding.Aac(640_000), bloodstream.audio.Layout.Surround71),
+            (Coding.Opus(96_000), bloodstream.audio.Layout.Mono),
+            (Coding.Opus(640_000), bloodstream.audio.Layout.Surround51),
+            (Coding.Opus(640_000), bloodstream.audio.Layout.Surround71),
+            (Coding.Opus(640_000), bloodstream.audio.Layout.Discrete(5)),
+        ] {
+            let channels = layout.channels().to_u64()
+            // 60 Hz, which an LFE channel carries too.
+            let (stream, packets) = encode_all(coding, layout, 0, tones(48_000, channels, 800))?
+            let file = dir.join("${stream.codec}-$channels")?
+            let track = Track { name: "", stream: .Audio(stream) }
+            write_all(file, .Matroska, [track], ZERO, [packets])?
+            let heard = decode_samples(file, "a:0")?
+            assert heard.len() >= 48_000 * channels
+            for channel in 0..channels {
+                let peak: f32 = 0.0
+                for i in 12_000..36_000 { peak = std.num.max(peak, heard[i * channels + channel].abs()) }
+                assert (peak - (channel + 1).to_f32() / 10.0).abs() < 0.03
+            }
+        }
+    }
+}
+
+test "packets do not depend on how the samples were split up" {
+    provide { Sys } {
+        let samples = tones(9_001, 2, 90)
+        for coding in [Coding.Aac(128_000), Coding.Opus(128_000), Coding.Flac] {
+            let (stream, whole) = encode_all(coding, .Stereo, -500, samples)?
+            assert whole[0].pts == -500 - stream.priming.to_i64()
+            // One frame at a time, across packets, a packet exactly, and several packets at once.
+            for frames in [1u64, 700, stream.packet_length.to_u64(), 5_000] {
+                let encoder = AudioEncoder.open(coding, .Stereo, 48_000, -500)?
+                let packets: Vec<bloodstream.codec.Packet> = []
+                let at: u64 = 0
+                while at < samples.len() {
+                    let to = std.num.min(at + frames * 2, samples.len())
+                    encoder.write(samples[at..to], mut packets) catch { _ => assert false }
+                    at = to
+                }
+                encoder.finish(mut packets)?
+                assert packets == whole
+            }
+        }
+    }
+}
+
+test "samples past full scale are clipped, and those that are not numbers are silent" {
+    assert clip(4.0) == 1.0
+    assert clip(-std.f32.INFINITY) == -1.0
+    assert clip(-0.25) == -0.25
+    assert clip(std.f32.NAN) == 0.0
+}
+
+test "a recording that was never finished still plays" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // 70 frames of video, and audio that runs about as long.
+        let video = [pattern_packet(n, GOP, 0, .LengthPrefixed) for n in 0..70]
+        let (aac, sound) = encode_all(.Aac(128_000), .Stereo, 0, tones(112_000, 2, 100))?
+        for container in [Container.Mp4, Container.Mov, Container.Matroska] {
+            let file = dir.join("$container")?
+            let microphone = Track { name: "", stream: .Audio(aac.clone()) }
+            let muxer = Muxer.create(file, container, [pattern_track(.LengthPrefixed)?, microphone], ZERO)?
+            let written = try fill(mut muxer, [video.clone(), sound.clone()])
+            muxer.abort()
+            assert written is .Ok
+            let raw = "$file.raw"
+            let _ = output_of("ffmpeg", [
+                "-v", "error", "-y", "-i", file.clone(), "-map", "0:v", "-fps_mode", "passthrough",
+                "-pix_fmt", "yuv420p", "-f", "rawvideo", raw.clone(),
+            ])?
+            let pixels = std.sys.Fs.read(raw)?
+            // Keyframe 60 closed everything before it.
+            assert pixels.len() >= 60 * picture(0).len()
+            assert pixels[..picture(0).len()] == picture(0)
+            assert packet_times(file, "a:0")?.len() >= 80
+        }
+        // Without video, a fragment closes every two seconds. The last one here is lost.
+        let file = dir.join("sound")?
+        let muxer = Muxer.create(file, .Mp4, [Track { name: "", stream: .Audio(aac) }], ZERO)?
+        let written = try fill(mut muxer, [sound])
+        muxer.abort()
+        assert written is .Ok
+        assert packet_times(file, "a:0")?.len() >= 90
+    }
+}
+
+test "frames coded out of order keep the times they are shown at" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shown: [i64; 7] = [0, 3, 1, 2, 6, 4, 5]
+        let packets = [
+            bloodstream.codec.Packet {
+                pts: shown[n], dts: n.to_i64() - 2, ..pattern_packet(n, GOP, 0, .LengthPrefixed)
+            } for n in 0..7
+        ]
+        for container in [Container.Mp4, Container.Mov, Container.Matroska] {
+            let file = dir.join("$container")?
+            write_all(file, container, [pattern_track(.LengthPrefixed)?], ZERO, [packets.clone()])?
+            let times = packet_times(file, "v:0")?
+            assert times.len() == 7
+            for n in 0..7 {
+                assert (times[n] - times[0] - shown[n].to_f64() * 1_001.0 / 30_000.0).abs() < 0.0011
+            }
+        }
+    }
+}
+
+test "a muxer refuses what would lose data or break the file" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tracks: Vec<Track> = [pattern_track(.LengthPrefixed)?]
+        let old = dir.join("old.mp4")?
+        std.sys.write_text(old, "a recording")?
+        assert refusal(old, .Mp4, tracks, ZERO) == .Some(.AlreadyExists)
+        assert std.sys.Fs.read_text(old)? == "a recording"
+
+        let nowhere = dir.join("missing/new.mp4")?
+        let .Some(.Native { code, message }) = refusal(nowhere, .Mp4, tracks, ZERO) else { assert false; return }
+        assert (code, message) == (-std.os.ENOENT, "No such file or directory")
+
+        assert refusal("", .Mp4, tracks, ZERO) is .Some(.Native)
+        let file = dir.join("new.mp4")?
+        assert refusal(file, .Mp4, [], ZERO) == .Some(.NoTracks)
+        let (opus, _) = encode_all(.Opus(64_000), .Stereo, 0, [])?
+        let sound = Track { name: "", stream: .Audio(opus) }
+        assert refusal(file, .Mov, [sound], ZERO) == .Some(.UnsupportedCodec)
+        assert !std.sys.Fs.exists(file)?
+
+        let muxer = Muxer.create(file, .Mp4, tracks, ZERO)?
+        let video = muxer.tracks()[0]
+        let packet = pattern_packet(1, 1, 0, .LengthPrefixed)
+        let results = [
+            try muxer.write(video, packet),
+            try muxer.write(video, packet),
+            try muxer.write(video, bloodstream.codec.Packet { dts: 9, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { pts: 9, dts: 9, ..packet.clone() }),
+            try muxer.write(TrackId { raw: 1 }, packet),
+            // Just over 100 days on, then where FFmpeg would wrap.
+            try muxer.write(video, bloodstream.codec.Packet { pts: 260_000_000, dts: 10, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { pts: std.i64.MAX, dts: 10, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { pts: 10, dts: std.i64.MIN, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { bytes: [], pts: 10, dts: 10, ..packet.clone() }),
+        ]
+        muxer.finish()?
+        assert results == [
+            .Ok(()), .Err(.OutOfOrder), .Err(.OutOfOrder), .Ok(()), .Err(.UnknownTrack),
+            .Err(.TimeOverflow), .Err(.TimeOverflow), .Err(.OutOfOrder), .Ok(()),
+        ]
+    }
+}
+
+priv fn refusal(
+    path: str,
+    container: Container,
+    tracks: [Track],
+    origin: bloodstream.clock.Pts,
+) -> Option<Error> needs { Sys } {
+    let created = try Muxer.create(path, container, tracks, origin)
+    match move created {
+        .Ok(muxer) => {
+            muxer.abort()
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+
+test "an encoder says why it refused" {
+    provide { Sys } {
+        let opened = try AudioEncoder.open(.Opus(64_000), .Stereo, 44_100, 0)
+        match move opened {
+            .Ok(encoder) => {
+                encoder.abort()
+                assert false
+            }
+            .Err(error) => {
+                let .Native { message, .. } = error else { assert false; return }
+                assert message.contains("44100")
+            }
+        }
+        let encoder = AudioEncoder.open(.Flac, .Stereo, 48_000, 0)?
+        let packets: Vec<bloodstream.codec.Packet> = []
+        let written = try encoder.write([0.0, 0.0, 0.0], mut packets)
+        encoder.abort()
+        assert written == .Err(.PartialFrame)
+
+        for start in [AudioEncoder.MAX_START + 1, -AudioEncoder.MAX_START - 1, std.i64.MIN] {
+            match move (try AudioEncoder.open(.Aac(128_000), .Stereo, 48_000, start)) {
+                .Ok(far) => {
+                    far.abort()
+                    assert false
+                }
+                .Err(error) => assert error == .TimeOverflow
+            }
+        }
+        let (_, last) = encode_all(.Opus(128_000), .Stereo, AudioEncoder.MAX_START, tones(700, 2, 100))?
+        assert last[0].pts < last[1].pts
+    }
+}
+
+test "a license is read from FFmpeg's own words" {
+    assert License.parse("LGPL version 2.1 or later") == .Lgpl
+    assert License.parse("LGPL version 3 or later") == .Lgpl
+    assert License.parse("GPL version 2 or later") == .Gpl
+    assert License.parse("nonfree and unredistributable") == .Restricted
+    provide { Sys } {
+        let build = Build.linked()
+        assert !build.version.is_empty()
+        assert (build.license is .Lgpl) == !(
+            build.configuration.contains("--enable-gpl") || build.configuration.contains("--enable-nonfree")
+        )
+    }
+}

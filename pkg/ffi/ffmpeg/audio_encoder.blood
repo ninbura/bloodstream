@@ -1,0 +1,141 @@
+/// Software audio encoding.
+namespace bloodstream.ffi.ffmpeg
+
+/// Bits per second, over all channels.
+pub type BitRate = u32 where self >= 6_000 && self <= 10_000_000
+
+/// What to encode to.
+@derive(Copy, Eq, Show)
+pub enum Coding {
+    Aac { bit_rate: BitRate }
+    /// Takes 8, 12, 16, 24 or 48 kHz.
+    Opus { bit_rate: BitRate }
+    /// Lossless at 24 bits, with 8 channels at most.
+    Flac
+}
+
+/// Encodes one track of samples without gaps. Call it from one thread at a time; it is not meant for
+/// audio callbacks.
+pub linear struct AudioEncoder {
+    priv handle: EncoderHandle
+    priv stream: bloodstream.codec.AudioStream
+    /// Clipped samples of the next packet, always less than a whole packet between calls.
+    priv pending: Vec<f32>
+    /// Samples per packet, over all channels.
+    priv full: u64
+    /// Time of the first pending sample.
+    priv position: i64
+}
+
+/// Furthest `start` from zero, either way. No stream gets from here to where times overflow.
+pub const AudioEncoder.MAX_START: i64 = 1 << 62
+
+/// `start` is the time of the first sample, counted in samples per channel. FFmpeg refuses rates and
+/// layouts the codec lacks.
+pub fn AudioEncoder.open(
+    coding: Coding,
+    layout: bloodstream.audio.Layout,
+    rate: bloodstream.audio.SampleRate,
+    start: i64,
+) -> AudioEncoder needs { Sys } fails { Error } {
+    if start > AudioEncoder.MAX_START || start < -AudioEncoder.MAX_START { fail Error.TimeOverflow }
+    let codec: bloodstream.codec.AudioCodec = match coding {
+        .Aac => .Aac
+        .Opus => .Opus
+        .Flac => .Flac
+    }
+    let bit_rate: u32 = match coding {
+        .Aac(bits) | .Opus(bits) => bits
+        .Flac => 0
+    }
+    let .Some(handle) = Sys.encoder_new() else { fail Error.OutOfMemory }
+    errdefer Sys.encoder_free(handle)
+    let channels = layout.channels()
+    let info = RawEncoderInfo {}
+    check(Sys.encoder_open(
+        handle, audio_codec_tag(codec), rate, layout_tag(layout), channels, bit_rate, mut info,
+    ))?
+    let config: Vec<u8> = Vec.filled(info.config_size, 0)
+    check(Sys.encoder_config(handle, mut config))?
+    let stream = bloodstream.codec.AudioStream {
+        codec, layout, rate, packet_length: info.packet_length, priming: info.priming, config,
+    }
+    let full = info.packet_length.to_u64() * channels.to_u64()
+    AudioEncoder { handle, stream, pending: Vec.with_capacity(full), full, position: start }
+}
+
+/// What the packets hold, for [[Muxer.create]].
+pub fn AudioEncoder.stream(encoder: AudioEncoder) -> bloodstream.codec.AudioStream {
+    encoder.stream.clone()
+}
+
+/// Encodes interleaved samples, appending each packet that completes to `out`. Samples past full
+/// scale are clipped, and those that are not numbers become silence. After any
+/// failure but `PartialFrame` the encoder is broken: abort it.
+pub fn AudioEncoder.write(
+    mut encoder: AudioEncoder,
+    samples: [f32],
+    mut out: Vec<bloodstream.codec.Packet>,
+) needs { Sys } fails { Error } {
+    if samples.len() % encoder.stream.layout.channels().to_u64() != 0 { fail Error.PartialFrame }
+    for sample in samples {
+        encoder.pending.push(clip(sample))
+        if encoder.pending.len() == encoder.full { encoder.encode_pending(mut out)? }
+    }
+}
+
+/// Encodes what is left and appends the last packets. The encoder is gone even on failure.
+pub fn AudioEncoder.finish(
+    move encoder: AudioEncoder,
+    mut out: Vec<bloodstream.codec.Packet>,
+) needs { Sys } fails { Error } {
+    let handle = encoder.handle
+    defer Sys.encoder_free(handle)
+    let AudioEncoder { pending, position, handle: _, stream: _, full: _ } = move encoder
+    if !pending.is_empty() {
+        check(Sys.encoder_send(handle, pending, position))?
+        drain(handle, mut out)?
+    }
+    check(Sys.encoder_send(handle, [], 0))?
+    drain(handle, mut out)?
+}
+
+/// Drops whatever has not come out yet.
+pub fn AudioEncoder.abort(move encoder: AudioEncoder) needs { Sys } {
+    let AudioEncoder { handle, stream: _, pending: _, full: _, position: _ } = move encoder
+    Sys.encoder_free(handle)
+}
+
+priv fn AudioEncoder.encode_pending(
+    mut encoder: AudioEncoder,
+    mut out: Vec<bloodstream.codec.Packet>,
+) needs { Sys } fails { Error } {
+    check(Sys.encoder_send(encoder.handle, encoder.pending, encoder.position))?
+    encoder.pending.clear()
+    encoder.position += encoder.stream.packet_length.to_i64()
+    drain(encoder.handle, mut out)?
+}
+
+/// Moves every finished packet out of FFmpeg.
+priv fn drain(
+    handle: EncoderHandle,
+    mut out: Vec<bloodstream.codec.Packet>,
+) needs { Sys } fails { Error } {
+    let info = RawPacketInfo {}
+    loop {
+        let ready = Sys.encoder_receive(handle, mut info)
+        check(ready)?
+        if ready == 0 { return }
+        let bytes: Vec<u8> = Vec.filled(info.size, 0)
+        check(Sys.encoder_read(handle, mut bytes))?
+        out.push(bloodstream.codec.Packet {
+            bytes, pts: info.pts, dts: info.dts, duration: info.duration, keyframe: info.keyframe != 0,
+        })
+    }
+}
+
+priv fn clip(sample: f32) -> f32 {
+    if sample > 1.0 { return 1.0 }
+    if sample < -1.0 { return -1.0 }
+    if sample == sample { sample } else { 0.0 }
+}

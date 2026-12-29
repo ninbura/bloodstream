@@ -1,0 +1,173 @@
+/// A moving test picture and an H.264 encoder that stores its pixels uncompressed (`I_PCM`), so
+/// tests have real video whose every decoded byte is known, without any encoder library.
+namespace bloodstream.ffi.ffmpeg
+
+priv const PATTERN_WIDTH: u32 = 64
+priv const PATTERN_HEIGHT: u32 = 48
+
+/// Frame `number` as 4:2:0 planes: Y, then Cb, then Cr.
+priv fn picture(number: u64) -> Vec<u8> {
+    let (width, height) = (PATTERN_WIDTH.to_u64(), PATTERN_HEIGHT.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3 / 2)
+    for y in 0..height {
+        for x in 0..width { out.push((16 + (x * 2 + y + number * 3) % 200).to_u8()) }
+    }
+    for plane in 0..2 {
+        for y in 0..height / 2 {
+            for x in 0..width / 2 { out.push((64 + (x + y * (plane + 1) + number) % 100).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Bits, most significant first.
+priv struct Bits {
+    priv bytes: Vec<u8>
+    /// Bits used in the last byte; 0 when it is full.
+    priv used: u32
+}
+
+priv fn put(mut bits: Bits, value: u32, count: u32) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        if bits.used == 0 { bits.bytes.push(0) }
+        let last = bits.bytes.len() - 1
+        bits.bytes[last] |= (((value >> left) & 1) << (7 - bits.used)).to_u8()
+        bits.used = (bits.used + 1) % 8
+    }
+}
+
+/// `ue(v)`, the Exp-Golomb code of an unsigned number.
+priv fn put_golomb(mut bits: Bits, value: u32) {
+    let length: u32 = 0
+    while (value + 1) >> (length + 1) != 0 { length += 1 }
+    put(mut bits, 0, length)
+    put(mut bits, value + 1, length + 1)
+}
+
+/// Ends the payload and wraps it into a NAL unit, escaping byte runs that look like a start code.
+priv fn nal_unit(header: u8, move bits: Bits) -> Vec<u8> {
+    put(mut bits, 1, 1)
+    let out: Vec<u8> = [header]
+    let zeros: u64 = 0
+    for byte in bits.bytes {
+        if zeros == 2 && byte <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(byte)
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+priv fn sequence_parameters() -> Vec<u8> {
+    let bits = Bits { bytes: [], used: 0 }
+    // Baseline profile, constraint sets 0 and 1, level 3.
+    put(mut bits, 66, 8)
+    put(mut bits, 0xc0, 8)
+    put(mut bits, 30, 8)
+    put_golomb(mut bits, 0)
+    // 4-bit frame numbers; frames are shown in the order they are coded.
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 2)
+    put_golomb(mut bits, 1)
+    put(mut bits, 0, 1)
+    put_golomb(mut bits, PATTERN_WIDTH / 16 - 1)
+    put_golomb(mut bits, PATTERN_HEIGHT / 16 - 1)
+    // Progressive, `direct_8x8_inference`, no cropping, no VUI.
+    put(mut bits, 0b1100, 4)
+    nal_unit(0x67, move bits)
+}
+
+priv fn picture_parameters() -> Vec<u8> {
+    let bits = Bits { bytes: [], used: 0 }
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 0)
+    // CAVLC, no picture order in slices, one slice group.
+    put(mut bits, 0, 2)
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 0)
+    // No weighted prediction, then three zero QP offsets.
+    put(mut bits, 0, 3)
+    put(mut bits, 0b111, 3)
+    // Slices say whether to deblock.
+    put(mut bits, 0b100, 3)
+    nal_unit(0x68, move bits)
+}
+
+/// Codes frame `number`, a keyframe at every multiple of `gop`.
+priv fn slice(number: u64, gop: u64) -> Vec<u8> {
+    let bits = Bits { bytes: [], used: 0 }
+    let keyframe = number % gop == 0
+    // First macroblock, an all-I slice, the parameter set.
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 7)
+    put_golomb(mut bits, 0)
+    put(mut bits, (number % gop % 16).to_u32(), 4)
+    if keyframe {
+        // Neighbouring IDR pictures need different ids.
+        put_golomb(mut bits, (number / gop % 2).to_u32())
+        put(mut bits, 0, 2)
+    } else {
+        put(mut bits, 0, 1)
+    }
+    // QP offset 0, deblocking off.
+    put_golomb(mut bits, 0)
+    put_golomb(mut bits, 1)
+    let pixels = picture(number)
+    let (width, height) = (PATTERN_WIDTH.to_u64(), PATTERN_HEIGHT.to_u64())
+    for block in 0..width * height / 256 {
+        // `I_PCM`, then its samples from the next whole byte.
+        put_golomb(mut bits, 25)
+        bits.used = 0
+        let (x, y) = (block % (width / 16) * 16, block / (width / 16) * 16)
+        for row in 0..16 {
+            let from = (y + row) * width + x
+            bits.bytes.push_bytes(pixels[from..from + 16])
+        }
+        for plane in 0..2 {
+            for row in 0..8 {
+                let from = width * height + plane * width * height / 4 + (y / 2 + row) * width / 2 + x / 2
+                bits.bytes.push_bytes(pixels[from..from + 8])
+            }
+        }
+    }
+    nal_unit(if keyframe { 0x65 } else { 0x61 }, move bits)
+}
+
+/// How NAL units are told apart, which differs between encoders.
+@derive(Copy, Eq, Show)
+priv enum Framing { AnnexB, LengthPrefixed }
+
+priv fn push_unit(mut out: Vec<u8>, unit: [u8], framing: Framing) {
+    let prefix: u32 = if framing is .AnnexB { 1 } else { unit.len().to_u32() }
+    out.push_u32_be(prefix)
+    out.push_bytes(unit)
+}
+
+priv fn pattern_config(framing: Framing) -> Vec<u8> {
+    let (sps, pps) = (sequence_parameters(), picture_parameters())
+    let out: Vec<u8> = []
+    if framing is .AnnexB {
+        push_unit(mut out, sps, .AnnexB)
+        push_unit(mut out, pps, .AnnexB)
+        return out
+    }
+    // An `avcC` record: 4-byte lengths, one of each parameter set.
+    out.push_bytes([1, sps[1], sps[2], sps[3], 0xff, 0xe1, 0, sps.len().to_u8()])
+    out.push_bytes(sps)
+    out.push_bytes([1, 0, pps.len().to_u8()])
+    out.push_bytes(pps)
+    out
+}
+
+/// Frame `number` of the pattern, shown at frame `start + number`.
+priv fn pattern_packet(number: u64, gop: u64, start: i64, framing: Framing) -> bloodstream.codec.Packet {
+    let bytes: Vec<u8> = []
+    push_unit(mut bytes, slice(number, gop), framing)
+    let at = start + number.to_i64()
+    bloodstream.codec.Packet { bytes, pts: at, dts: at, duration: 1, keyframe: number % gop == 0 }
+}
