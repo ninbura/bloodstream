@@ -4,9 +4,9 @@ namespace bloodstream.audio
 
 /// One writer and one reader over a fixed number of frames.
 ///
-/// Frames that do not fit are lost, and everything after them comes out that much too early. When
-/// [[Ring.Reader.lost]] rises, the mixing thread fell a whole ring behind: empty the ring and place
-/// the source anew with [[Mixer.start_at]].
+/// Frames that do not fit are lost, and everything after them comes out that much too early. So call
+/// [[Ring.Reader.recover]] before every [[Mixer.pull]], and when it answers true, place the source
+/// anew with [[Mixer.start_at]] first.
 pub struct Ring {
     /// `f32` bits.
     priv samples: Vec<Atomic<u32>>
@@ -17,7 +17,8 @@ pub struct Ring {
     priv written: std.sync.CachePadded<Atomic<u64>>
     /// Frames ever freed. Only the reader moves it, with `Release` once done with the samples.
     priv read: std.sync.CachePadded<Atomic<u64>>
-    /// Only the writer changes it.
+    /// Only the writer moves it, with `Release` after `written`: whoever sees a loss also sees every
+    /// frame from before it.
     priv lost: Atomic<u64>
 }
 
@@ -27,6 +28,8 @@ pub linear struct Ring.Writer {
 
 pub linear struct Ring.Reader {
     priv ring: Shared<Ring>
+    /// What `lost` was at the last recovery.
+    priv recovered: u64
 }
 
 /// Holds at least `frames` frames: the longest the reader may fall behind without losing any.
@@ -40,7 +43,7 @@ pub fn Ring.new(channels: ChannelCount, frames: FrameCount) -> (Ring.Writer, Rin
         read: std.sync.CachePadded.new(Atomic.new(0u64)),
         lost: Atomic.new(0u64),
     })
-    let reader = Ring.Reader { ring: shared.share() }
+    let reader = Ring.Reader { ring: shared.share(), recovered: 0 }
     (Ring.Writer { ring: move shared }, move reader)
 }
 
@@ -67,8 +70,8 @@ priv fn Ring.store(ring: Ring, samples: [f32], frames: u64) -> u64 {
             ring.samples[at + c].store(samples[i * ring.channels + c].to_bits(), .Relaxed)
         }
     }
-    if kept < frames { ring.lost.store(ring.lost.load(.Relaxed) + (frames - kept), .Relaxed) }
     if kept > 0 { ring.written.value.store(written + kept, .Release) }
+    if kept < frames { ring.lost.store(ring.lost.load(.Relaxed) + (frames - kept), .Release) }
     kept
 }
 
@@ -89,7 +92,18 @@ pub fn Ring.Reader.len(reader: Ring.Reader) -> u64 {
 }
 
 /// Frames that did not fit, ever.
-pub fn Ring.Reader.lost(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.lost.load(.Relaxed) } }
+pub fn Ring.Reader.lost(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.lost.load(.Acquire) } }
+
+/// Answers whether frames were lost since the last call, and if so empties the ring, so that the
+/// next frame read follows the loss.
+pub fn Ring.Reader.recover(mut reader: Ring.Reader) -> bool {
+    // A loss after this load is left for the next call, even if it happens before the ring is empty.
+    let lost = reader.lost()
+    if lost == reader.recovered { return false }
+    reader.recovered = lost
+    let _ = reader.advance(reader.len())
+    true
+}
 
 /// Copies the oldest frames into `out` without freeing them, answering how many whole frames it
 /// copied.
@@ -118,7 +132,7 @@ pub fn Ring.Reader.advance(mut reader: Ring.Reader, frames: u64) -> u64 {
 }
 
 pub fn Ring.Reader.close(move reader: Ring.Reader) {
-    let Ring.Reader { ring } = move reader
+    let Ring.Reader { ring, recovered: _ } = move reader
     ring.release()
 }
 
