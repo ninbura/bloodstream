@@ -1,0 +1,72 @@
+namespace bloodstream.audio
+
+test "every layout reports its channel count" {
+    assert Layout.Mono.channels() == 1
+    assert Layout.Stereo.channels() == 2
+    assert Layout.Surround51.channels() == 6
+    assert Layout.Surround71.channels() == 8
+    assert Layout.Discrete(ChannelCount(64)).channels() == 64
+}
+
+test "channel counts and sample rates are bounded" {
+    assert ChannelCount.check(0) is .None
+    assert ChannelCount.check(1_025) is .None
+    assert SampleRate.check(7_999) is .None
+    assert SampleRate.check(768_001) is .None
+    assert SampleRate.check(44_100) is .Some(_)
+}
+
+/// What one frame of `from` becomes in `to`.
+priv fn folded(from: Layout, to: Layout, frame: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(to.channels().to_u64(), 0.0)
+    for cell in matrix(from, to) { out[cell.output] += frame[cell.input] * cell.amount }
+    out
+}
+
+priv fn assert_near(actual: Vec<f32>, expected: Vec<f32>) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert (actual[i] - expected[i]).abs() < 1.0e-5 }
+}
+
+test "a layout passes through itself untouched" {
+    let layouts: [Layout; 5] = [.Mono, .Stereo, .Surround51, .Surround71, .Discrete(ChannelCount(10))]
+    for layout in layouts {
+        let frame = [(c + 1).to_f32() for c in 0..layout.channels()]
+        assert folded(layout, layout, frame) == frame
+    }
+}
+
+test "a microphone is as loud in both stereo channels, and only in the center of surround" {
+    assert folded(.Mono, .Stereo, [1.0]) == [1.0, 1.0]
+    assert folded(.Mono, .Surround51, [1.0]) == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    assert folded(.Mono, .Surround71, [1.0]) == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+test "surround folds down as BS.775 says, without the LFE" {
+    // Powers of ten tell the inputs apart in the sums.
+    let h = MINUS_3_DB
+    assert_near(folded(.Surround51, .Stereo, [1.0, 2.0, 10.0, 5_000.0, 100.0, 200.0]), [
+        1.0 + 10.0 * h + 100.0 * h
+        2.0 + 10.0 * h + 200.0 * h
+    ])
+    assert_near(folded(.Surround71, .Surround51, [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 100.0, 200.0]), [
+        1.0, 2.0, 3.0, 4.0, 100.0 + 10.0 * h, 200.0 + 20.0 * h
+    ])
+    assert_near(folded(.Surround51, .Surround71, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 6.0])
+    assert_near(folded(.Stereo, .Mono, [1.0, 0.5]), [0.75])
+    assert_near(folded(.Surround51, .Mono, [1.0, 2.0, 10.0, 5_000.0, 100.0, 200.0]), [1.5 + 10.0 * h + 150.0 * h])
+}
+
+test "discrete channels map by number, and extra ones are dropped" {
+    let three = Layout.Discrete(ChannelCount(3))
+    assert folded(three, .Stereo, [1.0, 2.0, 3.0]) == [1.0, 2.0]
+    assert folded(.Stereo, three, [1.0, 2.0]) == [1.0, 2.0, 0.0]
+}
+
+test "gains accept decibels and refuse what is not a finite amplitude in range" {
+    assert Gain.from_db(0.0)?.linear() == 1.0
+    assert (Gain.from_db(-6.0206)?.linear() - 0.5).abs() < 1.0e-5
+    assert Gain.from_db(std.f32.NEG_INFINITY)? == Gain.SILENCE
+    for db in [std.f32.NAN, std.f32.INFINITY, 40.0] { assert (try Gain.from_db(db)) is .Err(.GainOutOfRange) }
+    for linear in [-0.1f32, 64.1, std.f32.NAN] { assert (try Gain.from_linear(linear)) is .Err(.GainOutOfRange) }
+}

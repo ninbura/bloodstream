@@ -1,0 +1,138 @@
+/// Carries samples from a capture callback to the mixing thread. Neither side ever waits, takes a
+/// lock or allocates.
+namespace bloodstream.audio
+
+/// One writer and one reader over a fixed number of frames.
+///
+/// Position survives overflow: frames that do not fit are replaced by as many silent ones, so the
+/// Nth frame read is the Nth frame written or silence, and what follows is never early.
+pub struct Ring {
+    /// `f32` bits.
+    priv samples: Vec<Atomic<u32>>
+    priv channels: u64
+    /// Frames, a power of two.
+    priv capacity: u64
+    /// Frames ever stored. Only the writer moves it, with `Release` after the samples.
+    priv written: std.sync.CachePadded<Atomic<u64>>
+    /// Frames ever freed. Only the reader moves it, with `Release` once done with the samples.
+    priv read: std.sync.CachePadded<Atomic<u64>>
+    priv lost: Atomic<u64>
+}
+
+pub linear struct Ring.Writer {
+    priv ring: Shared<Ring>
+    /// Lost frames whose silence has not been stored yet.
+    priv owed: u64
+}
+
+pub linear struct Ring.Reader {
+    priv ring: Shared<Ring>
+}
+
+/// Holds at least `frames` frames: the longest the reader may fall behind without losing any.
+pub fn Ring.new(channels: ChannelCount, frames: FrameCount) -> (Ring.Writer, Ring.Reader) {
+    let capacity = power_of_two(frames.to_u64())
+    let shared = Shared.new(Ring {
+        samples: [Atomic.new(0u32) for _ in 0..capacity * channels.to_u64()],
+        channels: channels.to_u64(),
+        capacity,
+        written: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read: std.sync.CachePadded.new(Atomic.new(0u64)),
+        lost: Atomic.new(0u64),
+    })
+    let reader = Ring.Reader { ring: shared.share() }
+    (Ring.Writer { ring: move shared, owed: 0 }, move reader)
+}
+
+/// The smallest power of two holding `frames`.
+priv fn power_of_two(frames: u64) -> u64 {
+    let capacity: u64 = 1
+    while capacity < frames { capacity *= 2 }
+    capacity
+}
+
+/// Stores interleaved frames, answering how many fit. The rest are lost.
+pub fn Ring.Writer.write(mut writer: Ring.Writer, samples: [f32]) -> u64 fails { Error } {
+    let owed = writer.owed
+    let frames = whole_frames(samples.len(), writer.ring.with { ring => ring.channels })?
+    let (kept, still_owed) = writer.ring.with { ring => ring.store(samples, frames, owed) }
+    writer.owed = still_owed
+    kept
+}
+
+/// Pays off `owed` silent frames before storing any new one. Answers the frames kept and the
+/// silence now owed.
+priv fn Ring.store(ring: Ring, samples: [f32], frames: u64, owed: u64) -> (u64, u64) {
+    let written = ring.written.value.load(.Relaxed)
+    let space = ring.capacity - (written - ring.read.value.load(.Acquire))
+    let silent = std.num.min(owed, space)
+    for i in 0..silent {
+        let at = ring.slot(written + i)
+        for c in 0..ring.channels { ring.samples[at + c].store(0, .Relaxed) }
+    }
+    let kept = std.num.min(frames, space - silent)
+    for i in 0..kept {
+        let at = ring.slot(written + silent + i)
+        for c in 0..ring.channels {
+            ring.samples[at + c].store(samples[i * ring.channels + c].to_bits(), .Relaxed)
+        }
+    }
+    ring.written.value.store(written + silent + kept, .Release)
+    if kept < frames { ring.lost.fetch_add(frames - kept, .Relaxed) }
+    (kept, owed - silent + (frames - kept))
+}
+
+/// Index of the first sample of `frame`.
+@inline
+priv fn Ring.slot(ring: Ring, frame: u64) -> u64 { (frame & (ring.capacity - 1)) * ring.channels }
+
+pub fn Ring.Writer.close(move writer: Ring.Writer) {
+    let Ring.Writer { ring, owed: _ } = move writer
+    ring.release()
+}
+
+pub fn Ring.Reader.channels(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.channels } }
+
+/// Frames ready to read.
+pub fn Ring.Reader.len(reader: Ring.Reader) -> u64 {
+    reader.ring.with { ring => ring.written.value.load(.Acquire) - ring.read.value.load(.Relaxed) }
+}
+
+/// Frames the writer had no room for.
+pub fn Ring.Reader.lost(reader: Ring.Reader) -> u64 { reader.ring.with { ring => ring.lost.load(.Relaxed) } }
+
+/// Copies the oldest frames into `out` without freeing them, answering how many whole frames it
+/// copied.
+pub fn Ring.Reader.peek(reader: Ring.Reader, mut out: [f32]) -> u64 {
+    reader.ring.with { ring =>
+        let read = ring.read.value.load(.Relaxed)
+        let ready = ring.written.value.load(.Acquire) - read
+        let frames = std.num.min(ready, out.len() / ring.channels)
+        for i in 0..frames {
+            let at = ring.slot(read + i)
+            for c in 0..ring.channels {
+                out[i * ring.channels + c] = std.f32.from_bits(ring.samples[at + c].load(.Relaxed))
+            }
+        }
+        frames
+    }
+}
+
+/// Frees the oldest frames, at most those that are ready. Answers how many it freed.
+pub fn Ring.Reader.advance(mut reader: Ring.Reader, frames: u64) -> u64 {
+    let freed = std.num.min(frames, reader.len())
+    reader.ring.with { ring =>
+        ring.read.value.store(ring.read.value.load(.Relaxed) + freed, .Release)
+    }
+    freed
+}
+
+pub fn Ring.Reader.close(move reader: Ring.Reader) {
+    let Ring.Reader { ring } = move reader
+    ring.release()
+}
+
+priv fn whole_frames(samples: u64, channels: u64) -> u64 fails { Error } {
+    if samples % channels != 0 { fail Error.PartialFrame }
+    samples / channels
+}

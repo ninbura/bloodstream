@@ -1,5 +1,18 @@
-/// `bloodstream.audio`: mix tracks and channel layouts, with no fixed limit on either.
+/// `bloodstream.audio`: capture rings, the track mixer and loudness meters, with no fixed limit on
+/// sources, tracks or channels.
 Package {
     name: "bloodstream.audio"
     caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        // The 0.0.25 release still asks for `.Fs`. Go back to `.Blood` once the toolchain is newer.
+        Dep {
+            name: "audio"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "b240feb186a5e4bd07d786dfcf23572424fd6561"
+                path: "pkg/audio"
+            }
+        }
+    ]
 }

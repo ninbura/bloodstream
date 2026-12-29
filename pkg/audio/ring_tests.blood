@@ -1,0 +1,112 @@
+namespace bloodstream.audio
+
+/// Frames `from..to` of a stream whose samples are 1, 2, 3 and so on.
+priv fn counting(from: u64, to: u64, channels: u64) -> Vec<f32> {
+    [(i + 1).to_f32() for i in from * channels..to * channels]
+}
+
+test "frames come out as they went in, whatever the chunk sizes" (seed: u64, mut t: std.Tape) {
+    let channels = t.uint_span(1, 7)
+    let (writer, reader) = Ring.new(ChannelCount(channels.to_u32()), FrameCount(t.uint_span(1, 40).to_u32()))
+    let written: u64 = 0
+    let read: u64 = 0
+    // Which written frames had no room.
+    let lost: Vec<bool> = []
+    let lost_count: u64 = 0
+    for _ in 0..t.uint_span(1, 80) {
+        if t.bool() {
+            let frames = t.uint_span(0, 30)
+            let kept = writer.write(counting(written, written + frames, channels)) ?? 0
+            for i in 0..frames { lost.push(i >= kept) }
+            lost_count += frames - kept
+            written += frames
+        } else {
+            let out: Vec<f32> = Vec.filled(t.uint_span(0, 30) * channels, -1.0)
+            let ready = reader.len()
+            let frames = reader.peek(mut out)
+            assert frames == std.num.min(ready, out.len() / channels)
+            for i in 0..frames {
+                for c in 0..channels {
+                    let expected = if lost[read + i] { 0.0 } else { ((read + i) * channels + c + 1).to_f32() }
+                    assert out[i * channels + c] == expected
+                }
+            }
+            read += reader.advance(frames)
+        }
+        assert reader.lost() == lost_count
+        // Frames in the ring plus silence still owed.
+        assert read + reader.len() + writer.owed == written
+    }
+    writer.close()
+    reader.close()
+}
+
+test "silence stands in for exactly the frames that did not fit" {
+    let (writer, reader) = Ring.new(ChannelCount(1), FrameCount(4))
+    let out: Vec<f32> = Vec.filled(4, -1.0)
+    assert (writer.write([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) ?? 0) == 4
+    assert reader.peek(mut out) == 4
+    assert out == [1.0, 2.0, 3.0, 4.0]
+    assert reader.advance(9) == 4
+    assert (writer.write([7.0]) ?? 0) == 1
+    assert reader.peek(mut out) == 3
+    assert out[0..3] == [0.0, 0.0, 7.0]
+    assert reader.lost() == 2
+    writer.close()
+    reader.close()
+}
+
+test "a ring refuses part of a frame" {
+    let (writer, reader) = Ring.new(ChannelCount(2), FrameCount(8))
+    let outcome = try writer.write([1.0, 2.0, 3.0])
+    assert outcome is .Err(.PartialFrame)
+    assert reader.len() == 0
+    writer.close()
+    reader.close()
+}
+
+priv fn room(writer: Ring.Writer) -> u64 {
+    writer.ring.with { ring =>
+        ring.capacity - (ring.written.value.load(.Relaxed) - ring.read.value.load(.Acquire))
+    }
+}
+
+/// Waits for room before every write, so nothing may be lost.
+priv fn write_all(mut writer: Ring.Writer, frames: u64) {
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(at + 1 + at % 13, frames)
+        let samples = counting(at, end, 2)
+        while room(writer) < end - at {}
+        let _ = writer.write(samples) ?? 0
+        at = end
+    }
+}
+
+test "a writer and a reader on two threads agree on every sample" {
+    let frames: u64 = 100_000
+    let (writer, reader) = Ring.new(ChannelCount(2), FrameCount(64))
+    // Lends the writer to the other thread; the reader never touches the lock.
+    let lent = Shared.new_mutex(move writer)
+    let out: Vec<f32> = Vec.filled(64, 0.0)
+    let read: u64 = 0
+    let wrong: u64 = 0
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let writing = fork { lent.with_mutex { mut w => write_all(mut w, frames) } }
+            while read < frames {
+                let count = reader.peek(mut out)
+                for i in 0..count * 2 {
+                    if out[i] != (read * 2 + i + 1).to_f32() { wrong += 1 }
+                }
+                read += reader.advance(count)
+            }
+            writing.join_ok()
+        }
+    }
+    let lost = reader.lost()
+    lent.release_mutex_with({ move w => w.close() })
+    reader.close()
+    assert wrong == 0
+    assert lost == 0
+}

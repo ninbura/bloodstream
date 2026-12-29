@@ -1,0 +1,463 @@
+/// The mixer: any number of sources, each routed to any subset of any number of tracks.
+namespace bloodstream.audio
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The track was removed, or another mixer issued the id.
+    UnknownTrack
+    /// The source was removed, or another mixer issued the id.
+    UnknownSource
+    /// The samples end partway through a frame.
+    PartialFrame
+    /// The ring and the source have different channel counts.
+    ChannelMismatch
+    /// The gain is not a number in `0..=Gain.MAX_LINEAR`.
+    GainOutOfRange
+}
+
+/// Names one track until it is removed, and nothing after that.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TrackId {
+    priv raw: u64
+}
+
+pub struct Track {
+    pub name: str
+    pub layout: Layout
+}
+
+/// Frames mixed at a time.
+pub type BlockSize = u32 where self >= 1 && self <= 8_192
+
+@derive(Copy, Eq, Show)
+pub enum Polarity { Normal, Inverted }
+
+/// How one source is heard on one track.
+@derive(Copy, Eq, Show)
+pub struct Route {
+    pub gain: Gain = Gain.UNITY
+    pub muted: bool = false
+    pub polarity: Polarity = Polarity.Normal
+    /// Frames the source plays late, at the mixer's rate.
+    pub delay: FrameCount = 0
+}
+
+/// Where in a source's history a route listens, and how loudly.
+@derive(Copy, Eq)
+priv struct Tap {
+    /// Negative when inverted.
+    priv gain: f32
+    priv delay: u64
+}
+
+priv fn Route.tap(route: Route) -> Tap {
+    let gain = if route.muted { 0.0 } else { route.gain.linear }
+    Tap { gain: if route.polarity is .Inverted { -gain } else { gain }, delay: route.delay.to_u64() }
+}
+
+/// One nonzero entry of the matrix from source channels to track channels.
+@derive(Copy)
+priv struct Cell {
+    priv input: u64
+    priv output: u64
+    priv amount: f32
+}
+
+priv struct Mixer.Send {
+    priv source: SourceId
+    priv route: Route
+    /// What the last block ended with.
+    priv applied: Tap
+    priv cells: Vec<Cell>
+}
+
+priv struct Mixer.Bus {
+    priv track: Track
+    priv sends: Vec<Mixer.Send>
+    /// The last block, interleaved.
+    priv block: Vec<f32>
+}
+
+/// Mixes blocks of one size at one rate, on a timeline that counts frames from 0.
+///
+/// A frame written to a source has one moment on that timeline: it is mixed then or dropped, never
+/// shifted, so sources stay in sync through gaps and stalls. Track samples are not limited and can
+/// pass full scale.
+///
+/// `mix`, `write` and `pull` never allocate. The other calls may, so keep a mixer on a mixing thread
+/// and feed it from capture callbacks through a [[Ring]].
+pub struct Mixer {
+    priv rate: SampleRate
+    priv block: BlockSize
+    /// Frames mixed so far.
+    priv mixed: u64
+    priv sources: std.SlotMap<Timeline>
+    priv buses: std.SlotMap<Mixer.Bus>
+}
+
+pub fn Mixer.new(rate: SampleRate, block: BlockSize) -> Mixer {
+    Mixer { rate, block, mixed: 0, sources: std.SlotMap.new(), buses: std.SlotMap.new() }
+}
+
+pub fn Mixer.rate(mixer: Mixer) -> SampleRate { mixer.rate }
+
+pub fn Mixer.block_size(mixer: Mixer) -> BlockSize { mixer.block }
+
+/// First frame of the next block.
+pub fn Mixer.position(mixer: Mixer) -> u64 { mixer.mixed }
+
+pub fn Mixer.push_track(mut mixer: Mixer, move track: Track) -> TrackId {
+    let block = Vec.filled(mixer.block.to_u64() * track.layout.channels().to_u64(), 0.0)
+    TrackId { raw: mixer.buses.insert(Mixer.Bus { track, sends: [], block }).raw() }
+}
+
+pub fn Mixer.remove_track(mut mixer: Mixer, track: TrackId) fails { Error } {
+    let .Some(key) = std.SlotMap.Key.from_raw<Mixer.Bus>(track.raw) else { fail Error.UnknownTrack }
+    if mixer.buses.remove(key) is .None { fail Error.UnknownTrack }
+}
+
+pub fn Mixer.track(mixer: Mixer, track: TrackId) -> Option<view Track> {
+    let bus = mixer.buses.get_view(std.SlotMap.Key.from_raw<Mixer.Bus>(track.raw)?)?
+    .Some(bus.track)
+}
+
+/// The source's first frame plays at the start of the next block, unless [[Mixer.start_at]] says
+/// otherwise.
+pub fn Mixer.push_source(mut mixer: Mixer, move source: Source) -> SourceId {
+    SourceId { raw: mixer.sources.insert(Timeline.new(move source, mixer.rate, mixer.block, mixer.mixed)).raw() }
+}
+
+/// Ends the source and its routes at once, which can click. To fade out, mute them for a block
+/// first.
+pub fn Mixer.remove_source(mut mixer: Mixer, source: SourceId) fails { Error } {
+    let .Some(key) = std.SlotMap.Key.from_raw<Timeline>(source.raw) else { fail Error.UnknownSource }
+    if mixer.sources.remove(key) is .None { fail Error.UnknownSource }
+    let buses = mixer.buses.values_mut()
+    for bus in mut buses { bus.sends.retain { send => send.source != source } }
+}
+
+pub fn Mixer.source(mixer: Mixer, source: SourceId) -> Option<view Source> {
+    let timeline = mixer.sources.get_view(std.SlotMap.Key.from_raw<Timeline>(source.raw)?)?
+    .Some(timeline.source)
+}
+
+pub fn Mixer.stats(mixer: Mixer, source: SourceId) -> Option<Source.Stats> {
+    if source_index(mixer.sources, source) is .Some(at) {
+        .Some(mixer.sources.values_view()[at].stats(mixer.mixed))
+    } else {
+        .None
+    }
+}
+
+/// Adds a route or replaces the one there. The next block fades from the old settings to the new
+/// ones, and a new route fades in.
+pub fn Mixer.route(mut mixer: Mixer, source: SourceId, track: TrackId, route: Route) fails { Error } {
+    let .Some(from) = source_index(mixer.sources, source) else { fail Error.UnknownSource }
+    let .Some(to) = bus_index(mixer.buses, track) else { fail Error.UnknownTrack }
+    let delay = route.delay.to_u64()
+    let sources = mixer.sources.values_mut()
+    sources[from].reach_back(delay)
+    let layout = sources[from].source.layout
+    let buses = mixer.buses.values_mut()
+    for send in mut buses[to].sends {
+        if send.source == source {
+            send.route = route
+            return
+        }
+    }
+    let cells = matrix(layout, buses[to].track.layout)
+    buses[to].sends.push(Mixer.Send { source, route, applied: Tap { gain: 0.0, delay }, cells })
+}
+
+priv fn matrix(from: Layout, to: Layout) -> Vec<Cell> {
+    let cells: Vec<Cell> = []
+    for output in 0..to.channels().to_u64() {
+        for input in 0..from.channels().to_u64() {
+            let amount = fold(from, input, to, output)
+            if amount != 0.0 { cells.push(Cell { input, output, amount }) }
+        }
+    }
+    cells
+}
+
+/// Ends a route at once, which can click. To fade out, mute it for a block first. Answers whether
+/// there was one.
+pub fn Mixer.unroute(mut mixer: Mixer, source: SourceId, track: TrackId) -> bool {
+    let .Some(at) = bus_index(mixer.buses, track) else { return false }
+    let buses = mixer.buses.values_mut()
+    let before = buses[at].sends.len()
+    buses[at].sends.retain { send => send.source != source }
+    buses[at].sends.len() < before
+}
+
+pub fn Mixer.route_between(mixer: Mixer, source: SourceId, track: TrackId) -> Option<Route> {
+    for send in mixer.buses.values_view()[bus_index(mixer.buses, track)?].sends {
+        if send.source == source { return .Some(send.route) }
+    }
+    .None
+}
+
+/// Makes the next frame written to `source` play at `frame` of the timeline. Drops frames already
+/// written for `frame` or later. Call it when capture starts, and again after a break in it.
+///
+/// Start live sources a little ahead of [[Mixer.position]]: samples written after their block is
+/// mixed are too late to be heard.
+pub fn Mixer.start_at(mut mixer: Mixer, source: SourceId, frame: u64) fails { Error } {
+    let .Some(at) = source_index(mixer.sources, source) else { fail Error.UnknownSource }
+    let sources = mixer.sources.values_mut()
+    sources[at].start_at(frame, mixer.mixed)
+}
+
+/// Appends interleaved frames at the source's own rate. Answers how many it took, which is all of
+/// them unless the source is a full `lookahead` ahead; offer the rest again after the next block.
+pub fn Mixer.write(mut mixer: Mixer, source: SourceId, samples: [f32]) -> u64 fails { Error } {
+    let .Some(at) = source_index(mixer.sources, source) else { fail Error.UnknownSource }
+    let sources = mixer.sources.values_mut()
+    let _ = whole_frames(samples.len(), sources[at].channels)?
+    sources[at].write(samples, mixer.mixed)
+}
+
+/// Moves what `reader` holds into `source`, leaving frames the source has no room for. Answers how
+/// many frames it moved.
+pub fn Mixer.pull(mut mixer: Mixer, source: SourceId, mut reader: Ring.Reader) -> u64 fails { Error } {
+    let .Some(at) = source_index(mixer.sources, source) else { fail Error.UnknownSource }
+    let sources = mixer.sources.values_mut()
+    if reader.channels() != sources[at].channels { fail Error.ChannelMismatch }
+    sources[at].pull(mut reader, mixer.mixed)
+}
+
+/// Mixes the next block of every track.
+pub fn Mixer.mix(mut mixer: Mixer) {
+    let end = mixer.mixed + mixer.block.to_u64()
+    let sources = mixer.sources.values_mut()
+    for timeline in mut sources { timeline.complete(end) }
+    let buses = mixer.buses.values_mut()
+    for bus in mut buses { bus.mix(mixer.sources, mixer.mixed) }
+    mixer.mixed = end
+}
+
+priv fn Mixer.Bus.mix(mut bus: Mixer.Bus, sources: std.SlotMap<Timeline>, mixed: u64) {
+    for sample in mut bus.block { sample = 0.0 }
+    let outputs = bus.track.layout.channels().to_u64()
+    for send in mut bus.sends {
+        let .Some(at) = source_index(sources, send.source) else { continue }
+        let timeline = sources.values_view()[at]
+        let from = send.applied
+        let to = send.route.tap()
+        if from.delay == to.delay {
+            add(timeline, send.cells, mixed, to.delay, (from.gain, to.gain), outputs, mut bus.block)
+        } else {
+            add(timeline, send.cells, mixed, from.delay, (from.gain, 0.0), outputs, mut bus.block)
+            add(timeline, send.cells, mixed, to.delay, (0.0, to.gain), outputs, mut bus.block)
+        }
+        send.applied = to
+    }
+}
+
+/// Adds the block at `mixed`, heard `delay` frames late, with the gain moving in a line from `gain.0`
+/// to `gain.1`.
+priv fn add(
+    timeline: Timeline,
+    cells: [Cell],
+    mixed: u64,
+    delay: u64,
+    gain: (f32, f32),
+    outputs: u64,
+    mut block: [f32],
+) {
+    let (from, to) = gain
+    if from == 0.0 && to == 0.0 { return }
+    let frames = block.len() / outputs
+    let step = (to - from) / frames.to_f32()
+    for cell in cells {
+        for i in 0..frames {
+            let sample = timeline.samples[timeline.slot(mixed + i, delay) + cell.input]
+            block[i * outputs + cell.output] += sample * cell.amount * (from + step * (i + 1).to_f32())
+        }
+    }
+}
+
+/// The track's last mixed block, interleaved; silence before the first.
+pub fn Mixer.block(mixer: Mixer, track: TrackId) -> [f32] fails { Error } {
+    let .Some(at) = bus_index(mixer.buses, track) else { fail Error.UnknownTrack }
+    mixer.buses.values_view()[at].block.view_of()
+}
+
+/// Total channels of `selection` laid side by side, as an output that keeps tracks separate
+/// carries them.
+pub fn Mixer.channels(mixer: Mixer, selection: Selection) -> u64 fails { Error } {
+    let total: u64 = 0
+    for id in selection.tracks {
+        let .Some(track) = mixer.track(id) else { fail Error.UnknownTrack }
+        total += track.layout.channels().to_u64()
+    }
+    total
+}
+
+priv fn bus_index(buses: std.SlotMap<Mixer.Bus>, track: TrackId) -> Option<u64> {
+    buses.index_of(std.SlotMap.Key.from_raw<Mixer.Bus>(track.raw)?)
+}
+
+priv fn source_index(sources: std.SlotMap<Timeline>, source: SourceId) -> Option<u64> {
+    sources.index_of(std.SlotMap.Key.from_raw<Timeline>(source.raw)?)
+}
+
+/// Frames converted at a time.
+priv const CHUNK: u64 = 256
+
+/// Brings samples to the mixer's rate, and turns the ones that are not finite into silence.
+priv struct Converter {
+    /// One per channel, always in the same state.
+    priv channels: Vec<audio.MonoResampler>
+    priv input: Vec<f32>
+    priv output: Vec<f32>
+    /// Every channel's `output`, interleaved.
+    priv frames: Vec<f32>
+}
+
+priv fn Converter.new(channels: u64, from: SampleRate, to: SampleRate) -> Converter {
+    Converter {
+        channels: [audio.MonoResampler.new(from, to) for _ in 0..channels],
+        input: Vec.filled(CHUNK, 0.0),
+        output: Vec.filled(CHUNK, 0.0),
+        frames: Vec.filled(CHUNK * channels, 0.0),
+    }
+}
+
+/// Converts the start of `samples` into `frames`, making at most `room` frames.
+priv fn Converter.run(mut converter: Converter, samples: [f32], room: u64) -> audio.ResampleCounts {
+    let count = converter.channels.len()
+    let offered = std.num.min(samples.len() / count, CHUNK)
+    let limit = std.num.min(room, CHUNK)
+    let counts = audio.ResampleCounts { consumed: 0, written: 0 }
+    for c in 0..count {
+        for i in 0..offered { converter.input[i] = samples[i * count + c] }
+        let input = converter.input.view_of()[0..offered]
+        counts = converter.channels[c].process(input, mut converter.output.slice_mut(0, limit))
+        for i in 0..counts.written { converter.frames[i * count + c] = converter.output[i] }
+    }
+    counts
+}
+
+/// A source's samples by their place on the mixer's timeline, reaching back as far as its longest
+/// delay. In every call `mixed` is the mixer's position, the first frame not mixed yet.
+priv struct Timeline {
+    priv source: Source
+    priv channels: u64
+    priv converter: Converter
+    /// A ring of `capacity` frames.
+    priv samples: Vec<f32>
+    /// A power of two, at least `reach` plus the longest delay.
+    priv capacity: u64
+    /// Frames past `mixed` that may be stored.
+    priv reach: u64
+    /// Where the next written frame belongs; behind `mixed` when the source is late.
+    priv next: u64
+    /// End of the stored frames, in `mixed..=mixed + reach`.
+    priv filled: u64
+    priv starved: u64 = 0
+    priv late: u64 = 0
+    /// Where `pull` holds frames on their way in.
+    priv chunk: Vec<f32>
+}
+
+priv fn Timeline.new(move source: Source, rate: SampleRate, block: BlockSize, mixed: u64) -> Timeline {
+    let channels = source.layout.channels().to_u64()
+    let reach = block.to_u64() + source.lookahead.to_u64()
+    let capacity = power_of_two(reach)
+    let converter = Converter.new(channels, source.rate, rate)
+    let samples = Vec.filled(capacity * channels, 0.0)
+    let chunk = Vec.filled(CHUNK * channels, 0.0)
+    Timeline { source, channels, converter, samples, capacity, reach, next: mixed, filled: mixed, chunk }
+}
+
+/// Index of the first sample of the frame `delay` before `frame`, which may lie before the start.
+@inline
+priv fn Timeline.slot(timeline: Timeline, frame: u64, delay: u64) -> u64 {
+    ((frame + timeline.capacity - delay) & (timeline.capacity - 1)) * timeline.channels
+}
+
+/// Makes room for routes that read `delay` frames back. Older frames than were kept read as silence.
+priv fn Timeline.reach_back(mut timeline: Timeline, delay: u64) {
+    let capacity = power_of_two(timeline.reach + delay)
+    if capacity <= timeline.capacity { return }
+    let samples: Vec<f32> = Vec.filled(capacity * timeline.channels, 0.0)
+    for age in 1..=std.num.min(timeline.capacity, timeline.filled) {
+        let from = timeline.slot(timeline.filled, age)
+        let to = ((timeline.filled - age) & (capacity - 1)) * timeline.channels
+        for c in 0..timeline.channels { samples[to + c] = timeline.samples[from + c] }
+    }
+    timeline.samples = samples
+    timeline.capacity = capacity
+}
+
+priv fn Timeline.start_at(mut timeline: Timeline, at: u64, mixed: u64) {
+    timeline.next = at
+    timeline.filled = std.num.min(timeline.filled, std.num.max(at, mixed))
+    for channel in mut timeline.converter.channels { channel.reset() }
+}
+
+/// Answers how many frames of `samples` it took.
+priv fn Timeline.write(mut timeline: Timeline, samples: [f32], mixed: u64) -> u64 {
+    let end = mixed + timeline.reach
+    let taken: u64 = 0
+    while timeline.next < end {
+        let counts = timeline.converter.run(samples[taken * timeline.channels..], end - timeline.next)
+        if counts.consumed == 0 && counts.written == 0 { break }
+        taken += counts.consumed
+        timeline.place(counts.written, mixed)
+    }
+    taken
+}
+
+/// Answers how many frames it moved out of `reader`.
+priv fn Timeline.pull(mut timeline: Timeline, mut reader: Ring.Reader, mixed: u64) -> u64 {
+    let chunk = std.mem.take(mut timeline.chunk)
+    let moved: u64 = 0
+    loop {
+        let ready = reader.peek(mut chunk)
+        let taken = timeline.write(chunk.view_of()[0..ready * timeline.channels], mixed)
+        moved += reader.advance(taken)
+        if taken == 0 { break }
+    }
+    timeline.chunk = chunk
+    moved
+}
+
+/// Stores the converter's first `count` frames, all but the late ones.
+priv fn Timeline.place(mut timeline: Timeline, count: u64, mixed: u64) {
+    let end = timeline.next + count
+    let late = std.num.min(count, std.num.max(timeline.next, mixed) - timeline.next)
+    timeline.late += late
+    if late < count {
+        timeline.silence_until(timeline.next + late)
+        for i in late..count {
+            let at = timeline.slot(timeline.next + i, 0)
+            for c in 0..timeline.channels {
+                timeline.samples[at + c] = timeline.converter.frames[i * timeline.channels + c]
+            }
+        }
+        timeline.filled = end
+    }
+    timeline.next = end
+}
+
+priv fn Timeline.silence_until(mut timeline: Timeline, end: u64) {
+    while timeline.filled < end {
+        let at = timeline.slot(timeline.filled, 0)
+        for c in 0..timeline.channels { timeline.samples[at + c] = 0.0 }
+        timeline.filled += 1
+    }
+}
+
+/// Fills what is missing before `end` with silence. Silence before a start still to come is not
+/// starvation.
+priv fn Timeline.complete(mut timeline: Timeline, end: u64) {
+    if timeline.filled >= end { return }
+    timeline.starved += end - std.num.clamp(timeline.next, timeline.filled, end)
+    timeline.silence_until(end)
+}
+
+priv fn Timeline.stats(timeline: Timeline, mixed: u64) -> Source.Stats {
+    Source.Stats { waiting: timeline.filled - mixed, starved: timeline.starved, late: timeline.late }
+}

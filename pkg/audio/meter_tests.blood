@@ -1,0 +1,161 @@
+namespace bloodstream.audio
+
+/// Plays a 1 kHz sine for `ms`, at one peak level in dBFS per channel; `None` is a silent channel.
+priv fn play(mut meter: Meter, rate: SampleRate, ms: u64, levels: Vec<Option<f64>>) fails { Error } {
+    let amplitudes = [if level is .Some(db) { std.f64.pow(10.0, db / 20.0) } else { 0.0 } for level in levels]
+    let block: Vec<f32> = []
+    for i in 0..rate.to_u64() * ms / 1_000 {
+        let x = std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / rate.to_f64())
+        for amplitude in amplitudes { block.push((x * amplitude).to_f32()) }
+        if block.len() >= 4_096 {
+            meter.push(block)?
+            block.clear()
+        }
+    }
+    meter.push(block)?
+}
+
+priv fn both(db: f64) -> Vec<Option<f64>> { [.Some(db), .Some(db)] }
+
+priv fn assert_level(level: Option<f32>, expected: f32) {
+    let within_tolerance = level is .Some(lufs) && (lufs - expected).abs() <= 0.1
+    assert within_tolerance
+}
+
+test "a full-scale sine in one channel reads -3 LUFS at any rate" {
+    for rate in [44_100u32, 48_000, 96_000, 192_000] {
+        let meter = Meter.new(.Stereo, SampleRate(rate))
+        play(mut meter, SampleRate(rate), 1_000, [.Some(0.0), .None])?
+        assert_level(meter.loudness().integrated, -3.01)
+        assert_level(meter.loudness().momentary, -3.01)
+    }
+}
+
+test "EBU Tech 3341 cases 1 and 2: every window agrees on a steady tone" {
+    for db in [-23.0f64, -33.0] {
+        let meter = Meter.new(.Stereo, RATE)
+        play(mut meter, RATE, 20_000, both(db))?
+        let Loudness { momentary, short_term, integrated } = meter.loudness()
+        for level in [momentary, short_term, integrated] { assert_level(level, db.to_f32()) }
+    }
+}
+
+test "EBU Tech 3341 cases 3 to 5: quiet passages are gated out" {
+    let programs: Vec<Vec<(u64, f64)>> = [
+        [(10_000, -36.0), (60_000, -23.0), (10_000, -36.0)]
+        [(10_000, -72.0), (10_000, -36.0), (60_000, -23.0), (10_000, -36.0), (10_000, -72.0)]
+        [(20_000, -26.0), (20_100, -20.0), (20_000, -26.0)]
+    ]
+    for program in programs {
+        let meter = Meter.new(.Stereo, RATE)
+        for (ms, db) in program { play(mut meter, RATE, ms, both(db))? }
+        assert_level(meter.loudness().integrated, -23.0)
+    }
+}
+
+test "a program below -70 LUFS has no integrated loudness" {
+    let meter = Meter.new(.Stereo, RATE)
+    play(mut meter, RATE, 1_000, both(-75.0))?
+    assert_level(meter.loudness().momentary, -75.0)
+    assert meter.loudness().integrated is .None
+}
+
+test "EBU Tech 3341 case 6: surround channels weigh more, and the LFE nothing" {
+    let meter = Meter.new(.Surround51, RATE)
+    play(mut meter, RATE, 20_000, [.Some(-28.0), .Some(-28.0), .Some(-24.0), .Some(0.0), .Some(-30.0), .Some(-30.0)])?
+    assert_level(meter.loudness().integrated, -23.0)
+}
+
+test "the true peak finds what falls between samples" {
+    // At a quarter of the sample rate and 45 degrees, every sample misses the crest by 3 dB.
+    let meter = Meter.new(.Mono, RATE)
+    let samples = [std.f64.sin(std.f64.TAU * (i.to_f64() / 4.0 + 0.125)).to_f32() for i in 0..4_800]
+    meter.push(samples)?
+    let peak = meter.peaks()[0]
+    assert (peak.sample - 0.7071).abs() < 0.0001
+    // Tech 3341 allows +0.2 and -0.4 dB.
+    assert peak.between > 0.955 && peak.between < 1.023
+}
+
+test "each channel has its own peak until it is cleared" {
+    let meter = Meter.new(.Stereo, RATE)
+    meter.push([0.25, -0.5, 0.0, 0.0])?
+    assert meter.peaks()[0].sample == 0.25
+    assert meter.peaks()[1].sample == 0.5
+    meter.clear_peaks()
+    assert meter.peaks() == [Peak {}, Peak {}]
+}
+
+test "silence and too little audio have no loudness" {
+    let meter = Meter.new(.Stereo, RATE)
+    play(mut meter, RATE, 300, both(-20.0))?
+    assert meter.loudness() == Loudness { momentary: .None, short_term: .None, integrated: .None }
+    play(mut meter, RATE, 100, both(-20.0))?
+    assert meter.loudness().momentary.is_some()
+    assert meter.loudness().short_term is .None
+    play(mut meter, RATE, 5_000, [.None, .None])?
+    assert meter.loudness().momentary is .None
+    assert meter.loudness().short_term is .None
+    assert meter.loudness().integrated.is_some()
+}
+
+test "a reset meter measures like a new one" {
+    let used = Meter.new(.Stereo, RATE)
+    play(mut used, RATE, 3_210, both(-3.0))?
+    used.reset()
+    let fresh = Meter.new(.Stereo, RATE)
+    play(mut used, RATE, 4_000, both(-30.0))?
+    play(mut fresh, RATE, 4_000, both(-30.0))?
+    assert used.loudness() == fresh.loudness()
+    assert used.peaks() == fresh.peaks()
+}
+
+test "samples that are not finite count as silence, and the meter recovers" {
+    let meter = Meter.new(.Mono, RATE)
+    meter.push([std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY])?
+    assert meter.peaks() == [Peak {}]
+    play(mut meter, RATE, 1_000, [.Some(-20.0)])?
+    assert_level(meter.loudness().momentary, -23.0)
+}
+
+test "a meter refuses part of a frame" {
+    let meter = Meter.new(.Stereo, RATE)
+    assert (try meter.push([1.0])) is .Err(.PartialFrame)
+}
+
+test "any program reads the same in any chunks, and as Blood's offline meter has it" (seed: u64, mut t: std.Tape) {
+    // Both meters use the same filters, so a low rate only makes this quicker.
+    let rate: SampleRate = 8_000
+    let samples: Vec<f32> = []
+    for _ in 0..t.uint_span(1, 4) {
+        let level = std.f64.pow(10.0, -t.pick(50).to_f64() / 20.0)
+        let hz = 100.0 + t.pick(3_000).to_f64()
+        for i in 0..t.uint_span(1, 7) * 400 {
+            let x = level * std.f64.sin(std.f64.TAU * hz * i.to_f64() / 8_000.0)
+            samples.push(x.to_f32())
+            samples.push((x * 0.5).to_f32())
+        }
+    }
+    let whole = Meter.new(.Stereo, rate)
+    whole.push(samples)?
+    let pieces = Meter.new(.Stereo, rate)
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + 2 * t.uint_span(1, 1_500), samples.len())
+        pieces.push(samples.view_of()[at..end])?
+        at = end
+    }
+    assert whole.loudness() == pieces.loudness()
+    assert whole.peaks() == pieces.peaks()
+    // Shorter programs have no full gating block here, while the offline meter improvises one.
+    if samples.len() < 2 * 3_200 { return }
+    let offline = audio.measure_lufs(samples, rate)
+    if whole.loudness().integrated is .Some(level) {
+        assert (level - offline.integrated_lufs).abs() < 0.2
+    } else {
+        assert offline.integrated_lufs == -120.0
+    }
+    let loudest: f32 = 0.0
+    for peak in whole.peaks() { loudest = std.f32.max(loudest, peak.between) }
+    assert (audio.lin_to_db(loudest.to_f64()) - offline.true_peak_dbtp).abs() < 0.01
+}
