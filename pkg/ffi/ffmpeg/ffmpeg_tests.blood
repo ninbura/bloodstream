@@ -139,7 +139,7 @@ test "a file in any container plays back every video frame, in sync with every a
             (Container.Matroska, Framing.LengthPrefixed),
             (Container.Matroska, Framing.AnnexB),
         ] {
-            let coding: Coding = if container is .Mov { .Aac(96_000) } else { .Opus(96_000) }
+            let coding: Coding = if container is .Mov { .Aac(192_000) } else { .Opus(96_000) }
             let (second, second_packets) = encode_all(coding, .Stereo, first_sample, heard)?
             let video = [pattern_packet(n, GOP, first_frame, framing) for n in 0..frames]
             let tracks: Vec<Track> = [
@@ -168,9 +168,12 @@ test "a file in any container plays back every video frame, in sync with every a
                 assert (heard_at - shown_at[0]).abs() < 0.0015
                 let samples = decode_samples(file, track)?
                 assert samples.len() >= heard.len()
+                // FFmpeg 8 and older decode the priming of AAC in Matroska, before time zero, instead of
+                // skipping it.
+                let lead: u64 = if samples.len() >= heard.len() + 2 * 1_024 { 2 * 1_024 } else { 0 }
                 // Away from the ends. A shift by one sample would change it by 0.006 on average.
                 let error: f64 = 0.0
-                for i in 20_000..160_000 { error += (samples[i] - heard[i]).abs().to_f64() }
+                for i in 20_000..160_000 { error += (samples[lead + i] - heard[i]).abs().to_f64() }
                 assert error / 140_000.0 < 0.002
             }
             let names = output_of("ffprobe", [
