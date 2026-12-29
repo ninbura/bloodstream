@@ -27,6 +27,9 @@ pub linear struct AudioEncoder {
     priv position: i64
 }
 
+/// Furthest `start` from zero, either way. No stream gets from here to where times overflow.
+pub const AudioEncoder.MAX_START: i64 = 1 << 62
+
 /// `start` is the time of the first sample, counted in samples per channel. FFmpeg refuses rates and
 /// layouts the codec lacks.
 pub fn AudioEncoder.open(
@@ -35,6 +38,7 @@ pub fn AudioEncoder.open(
     rate: bloodstream.audio.SampleRate,
     start: i64,
 ) -> AudioEncoder needs { Sys } fails { Error } {
+    if start > AudioEncoder.MAX_START || start < -AudioEncoder.MAX_START { fail Error.TimeOverflow }
     let codec: bloodstream.codec.AudioCodec = match coding {
         .Aac => .Aac
         .Opus => .Opus
@@ -51,8 +55,6 @@ pub fn AudioEncoder.open(
     check(Sys.encoder_open(
         handle, audio_codec_tag(codec), rate, layout_tag(layout), channels, bit_rate, mut info,
     ))?
-    // One further back is the value FFmpeg reads as "no time".
-    let _ = start.checked_sub(info.priming.to_i64() + 1) catch { std.Overflow => fail Error.TimeOverflow }
     let config: Vec<u8> = Vec.filled(info.config_size, 0)
     check(Sys.encoder_config(handle, mut config))?
     let stream = bloodstream.codec.AudioStream {
@@ -108,12 +110,9 @@ priv fn AudioEncoder.encode_pending(
     mut encoder: AudioEncoder,
     mut out: Vec<bloodstream.codec.Packet>,
 ) needs { Sys } fails { Error } {
-    let next = encoder.position.checked_add(encoder.stream.packet_length.to_i64()) catch {
-        std.Overflow => fail Error.TimeOverflow
-    }
     check(Sys.encoder_send(encoder.handle, encoder.pending, encoder.position))?
     encoder.pending.clear()
-    encoder.position = next
+    encoder.position += encoder.stream.packet_length.to_i64()
     drain(encoder.handle, mut out)?
 }
 

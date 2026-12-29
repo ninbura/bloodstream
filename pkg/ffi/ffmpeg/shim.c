@@ -309,7 +309,10 @@ static int start_file(struct muxer *muxer, uint32_t has_video) {
     }
     if (code >= 0) code = avformat_write_header(muxer->format, &options);
     av_dict_free(&options);
-    return code < 0 ? code : 0;
+    if (code < 0) return code;
+    /* Matroska's header does not report a full disk by itself. */
+    avio_flush(muxer->format->pb);
+    return muxer->format->pb->error;
 }
 
 /* Creates the file, refusing one that exists, and writes its header. Leaves no file on failure. */

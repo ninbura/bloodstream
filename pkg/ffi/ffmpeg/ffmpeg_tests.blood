@@ -360,10 +360,17 @@ test "a muxer refuses what would lose data or break the file" {
             try muxer.write(video, bloodstream.codec.Packet { dts: 9, ..packet.clone() }),
             try muxer.write(video, bloodstream.codec.Packet { pts: 9, dts: 9, ..packet.clone() }),
             try muxer.write(TrackId { raw: 1 }, packet),
+            // Just over 100 days on, then where FFmpeg would wrap.
+            try muxer.write(video, bloodstream.codec.Packet { pts: 260_000_000, dts: 10, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { pts: std.i64.MAX, dts: 10, ..packet.clone() }),
+            try muxer.write(video, bloodstream.codec.Packet { pts: 10, dts: std.i64.MIN, ..packet.clone() }),
             try muxer.write(video, bloodstream.codec.Packet { bytes: [], pts: 10, dts: 10, ..packet.clone() }),
         ]
         muxer.finish()?
-        assert results == [.Ok(()), .Err(.OutOfOrder), .Err(.OutOfOrder), .Ok(()), .Err(.UnknownTrack), .Ok(())]
+        assert results == [
+            .Ok(()), .Err(.OutOfOrder), .Err(.OutOfOrder), .Ok(()), .Err(.UnknownTrack),
+            .Err(.TimeOverflow), .Err(.TimeOverflow), .Err(.OutOfOrder), .Ok(()),
+        ]
     }
 }
 
@@ -402,20 +409,17 @@ test "an encoder says why it refused" {
         encoder.abort()
         assert written == .Err(.PartialFrame)
 
-        // Times next to the ends of what fits.
-        match move (try AudioEncoder.open(.Aac(128_000), .Stereo, 48_000, std.i64.MIN + 1_024)) {
-            .Ok(early) => {
-                early.abort()
-                assert false
+        for start in [AudioEncoder.MAX_START + 1, -AudioEncoder.MAX_START - 1, std.i64.MIN] {
+            match move (try AudioEncoder.open(.Aac(128_000), .Stereo, 48_000, start)) {
+                .Ok(far) => {
+                    far.abort()
+                    assert false
+                }
+                .Err(error) => assert error == .TimeOverflow
             }
-            .Err(error) => assert error == .TimeOverflow
         }
-        let late = AudioEncoder.open(.Aac(128_000), .Stereo, 48_000, std.i64.MAX - 100)?
-        let overflowed = try late.write(tones(1_024, 2, 100), mut packets)
-        late.abort()
-        assert overflowed == .Err(.TimeOverflow)
-        assert (try since(std.i64.MIN, 0)) == .Err(.TimeOverflow)
-        assert (try since(std.i64.MIN, 1)) == .Err(.TimeOverflow)
+        let (_, last) = encode_all(.Opus(128_000), .Stereo, AudioEncoder.MAX_START, tones(700, 2, 100))?
+        assert last[0].pts < last[1].pts
     }
 }
 

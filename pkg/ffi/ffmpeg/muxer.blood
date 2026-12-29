@@ -30,11 +30,17 @@ pub struct TrackId {
     priv raw: u32
 }
 
+/// Furthest a packet may be from the file's zero, either way. FFmpeg wraps times it cannot represent
+/// without an error, and this keeps every one of them far from that.
+priv const MAX_LENGTH: std.time.Duration = std.time.Duration { ns: 100 * 86_400 * 1_000_000_000 }
+
 /// What the muxer remembers of a track between packets.
 @derive(Copy)
 priv struct Lane {
     /// The last whole unit of the stream's time at or before the file's zero.
     priv origin: i64
+    /// [[MAX_LENGTH]] in the stream's unit.
+    priv limit: i64
     priv last_dts: Option<i64>
 }
 
@@ -62,8 +68,8 @@ pub fn Muxer.create(
     for track in tracks {
         if !container.supports(track.stream) { fail Error.UnsupportedCodec }
         if track.stream is .Video { has_video = 1 }
-        let (whole, offset) = split_origin(track.stream, origin)?
-        lanes.push(Lane { origin: whole, last_dts: .None })
+        let (lane, offset) = open_lane(track.stream, origin)?
+        lanes.push(lane)
         offsets.push(offset)
     }
     let .Some(handle) = Sys.muxer_new(container_tag(container)) else { fail Error.OutOfMemory }
@@ -79,8 +85,8 @@ pub fn Muxer.tracks(muxer: Muxer) -> Vec<TrackId> {
 }
 
 /// Queues a packet, and writes out every packet that is no longer waiting for an earlier one from
-/// another track. A silent track holds the others back for up to ten seconds. After a `Native`
-/// failure the file is broken: abort it.
+/// another track. A silent track holds the others back for up to ten seconds. After a `Native` or
+/// `OutOfMemory` failure the file is broken: abort it.
 pub fn Muxer.write(
     mut muxer: Muxer,
     track: TrackId,
@@ -92,8 +98,8 @@ pub fn Muxer.write(
     if packet.dts > packet.pts { fail Error.OutOfOrder }
     if lane.last_dts is .Some(last) && packet.dts <= last { fail Error.OutOfOrder }
     let info = RawPacketInfo {
-        pts: since(packet.pts, lane.origin)?,
-        dts: since(packet.dts, lane.origin)?,
+        pts: lane.since_origin(packet.pts)?,
+        dts: lane.since_origin(packet.dts)?,
         duration: packet.duration,
         keyframe: if packet.keyframe { 1 } else { 0 },
     }
@@ -114,24 +120,25 @@ pub fn Muxer.abort(move muxer: Muxer) needs { Sys } {
     Sys.muxer_free(handle)
 }
 
-/// `origin` as whole units of the stream's time, and the nanoseconds left over. A unit of video is a
-/// whole frame, so dropping the rest would shift the track against the others.
-priv fn split_origin(
+/// Counts a stream's times from `origin`: in whole units, with the nanoseconds left over beside them.
+/// A unit of video is a whole frame, so dropping the rest would shift the track against the others.
+priv fn open_lane(
     stream: bloodstream.codec.Stream,
     origin: bloodstream.clock.Pts,
-) -> (i64, i64) fails { Error } {
+) -> (Lane, i64) fails { Error } {
     try {
-        let whole = origin.rescale(stream.timebase()?, .Down)?
-        (whole.ticks(), origin.since(whole)?.ns)
+        let unit = stream.timebase()?
+        let whole = origin.rescale(unit, .Down)?
+        let limit = bloodstream.clock.Pts.new(MAX_LENGTH.ns, bloodstream.clock.Timebase.NANOS).rescale(unit, .Down)?
+        (Lane { origin: whole.ticks(), limit: limit.ticks(), last_dts: .None }, origin.since(whole)?.ns)
     } catch {
         _ => fail Error.TimeOverflow
     }
 }
 
-priv fn since(at: i64, origin: i64) -> i64 fails { Error } {
-    let ticks = at.checked_sub(origin) catch { std.Overflow => fail Error.TimeOverflow }
-    // FFmpeg reads this one as "no time".
-    if ticks == std.i64.MIN { fail Error.TimeOverflow }
+priv fn Lane.since_origin(lane: Lane, at: i64) -> i64 fails { Error } {
+    let ticks = at.checked_sub(lane.origin) catch { std.Overflow => fail Error.TimeOverflow }
+    if ticks > lane.limit || ticks < -lane.limit { fail Error.TimeOverflow }
     ticks
 }
 

@@ -106,7 +106,8 @@ pub enum Error {
     OutOfOrder
     /// The samples end partway through a frame.
     PartialFrame
-    /// A time does not fit its stream's unit.
+    /// A time is too far out: over 100 days from the file's zero, or an encoder's `start` past
+    /// `AudioEncoder.MAX_START`.
     TimeOverflow
     /// FFmpeg could not allocate memory.
     OutOfMemory
