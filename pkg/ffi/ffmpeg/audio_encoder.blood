@@ -36,8 +36,8 @@ pub fn AudioEncoder.open(
     start: i64,
 ) -> AudioEncoder needs { Sys } fails { Error } {
     let codec: bloodstream.codec.AudioCodec = match coding {
-        .Aac(_) => .Aac
-        .Opus(_) => .Opus
+        .Aac => .Aac
+        .Opus => .Opus
         .Flac => .Flac
     }
     let bit_rate: u32 = match coding {
@@ -51,6 +51,8 @@ pub fn AudioEncoder.open(
     check(Sys.encoder_open(
         handle, audio_codec_tag(codec), rate, layout_tag(layout), channels, bit_rate, mut info,
     ))?
+    // One further back is the value FFmpeg reads as "no time".
+    let _ = start.checked_sub(info.priming.to_i64() + 1) catch { std.Overflow => fail Error.TimeOverflow }
     let config: Vec<u8> = Vec.filled(info.config_size, 0)
     check(Sys.encoder_config(handle, mut config))?
     let stream = bloodstream.codec.AudioStream {
@@ -66,8 +68,8 @@ pub fn AudioEncoder.stream(encoder: AudioEncoder) -> bloodstream.codec.AudioStre
 }
 
 /// Encodes interleaved samples, appending each packet that completes to `out`. Samples past full
-/// scale are clipped, and those that are not numbers become silence. After a `Native` failure the
-/// encoder is broken: abort it.
+/// scale are clipped, and those that are not numbers become silence. After any
+/// failure but `PartialFrame` the encoder is broken: abort it.
 pub fn AudioEncoder.write(
     mut encoder: AudioEncoder,
     samples: [f32],
@@ -106,9 +108,12 @@ priv fn AudioEncoder.encode_pending(
     mut encoder: AudioEncoder,
     mut out: Vec<bloodstream.codec.Packet>,
 ) needs { Sys } fails { Error } {
+    let next = encoder.position.checked_add(encoder.stream.packet_length.to_i64()) catch {
+        std.Overflow => fail Error.TimeOverflow
+    }
     check(Sys.encoder_send(encoder.handle, encoder.pending, encoder.position))?
     encoder.pending.clear()
-    encoder.position += encoder.stream.packet_length.to_i64()
+    encoder.position = next
     drain(encoder.handle, mut out)?
 }
 

@@ -53,7 +53,7 @@ static void begin_call(void) {
 static size_t copy_text(const char *text, uint8_t *out, size_t capacity) {
     size_t length = strlen(text);
     if (length > capacity) length = capacity;
-    memcpy(out, text, length);
+    if (length > 0) memcpy(out, text, length);
     return length;
 }
 
@@ -78,11 +78,20 @@ size_t bloodstream_ffmpeg_build_text(uint32_t which, uint8_t *out, size_t capaci
 
 /* Muxing */
 
+/* How one stream's packet times turn into the file's. */
+struct lane {
+    /* What packet times count. The muxer may pick another unit for the file. */
+    AVRational timebase;
+    /* Nanoseconds from the whole unit that packet times start at to the file's zero. */
+    int64_t offset;
+};
+
 struct muxer {
     AVFormatContext *format;
     AVPacket *packet;
-    /* What each stream's packet times count. The muxer may pick another unit for the file. */
-    AVRational *timebases;
+    struct lane *lanes;
+    /* -1 when closed. */
+    int file;
 };
 
 struct video_track {
@@ -96,6 +105,8 @@ struct video_track {
     uint32_t full_range;
     uint32_t rate_num;
     uint32_t rate_den;
+    uint32_t padding;
+    int64_t offset;
 };
 
 struct audio_track {
@@ -105,6 +116,7 @@ struct audio_track {
     uint32_t packet_length;
     uint32_t priming;
     uint32_t layout;
+    int64_t offset;
 };
 
 struct packet_info {
@@ -115,11 +127,49 @@ struct packet_info {
     uint32_t keyframe;
 };
 
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+static int write_file(void *source, const uint8_t *bytes, int size) {
+#else
+static int write_file(void *source, uint8_t *bytes, int size) {
+#endif
+    const struct muxer *muxer = source;
+    int written = 0;
+    while (written < size) {
+        ssize_t count = write(muxer->file, bytes + written, (size_t)(size - written));
+        if (count >= 0) written += (int)count;
+        else if (errno != EINTR) return AVERROR(errno);
+    }
+    return size;
+}
+
+static int64_t seek_file(void *source, int64_t offset, int whence) {
+    const struct muxer *muxer = source;
+    /* FFmpeg also asks for the size this way, which it can do without. */
+    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) return AVERROR(ENOSYS);
+    off_t at = lseek(muxer->file, offset, whence);
+    return at < 0 ? AVERROR(errno) : at;
+}
+
+/* Writes out what FFmpeg buffered and closes the file, if one is open. */
+static int close_file(struct muxer *muxer) {
+    int code = 0;
+    AVIOContext *io = muxer->format ? muxer->format->pb : NULL;
+    if (io) {
+        avio_flush(io);
+        code = io->error;
+        av_freep(&io->buffer);
+        avio_context_free(&muxer->format->pb);
+    }
+    if (muxer->file >= 0 && close(muxer->file) < 0 && code >= 0) code = AVERROR(errno);
+    muxer->file = -1;
+    return code;
+}
+
 void bloodstream_ffmpeg_muxer_free(struct muxer *muxer) {
-    if (muxer->format) avio_closep(&muxer->format->pb);
+    close_file(muxer);
     avformat_free_context(muxer->format);
     av_packet_free(&muxer->packet);
-    av_free(muxer->timebases);
+    av_free(muxer->lanes);
     av_free(muxer);
 }
 
@@ -129,6 +179,7 @@ struct muxer *bloodstream_ffmpeg_muxer_new(uint32_t container) {
     if (container >= FF_ARRAY_ELEMS(names)) return NULL;
     struct muxer *muxer = av_mallocz(sizeof *muxer);
     if (!muxer) return NULL;
+    muxer->file = -1;
     muxer->packet = av_packet_alloc();
     if (!muxer->packet ||
         avformat_alloc_output_context2(&muxer->format, NULL, names[container], NULL) < 0) {
@@ -140,18 +191,18 @@ struct muxer *bloodstream_ffmpeg_muxer_new(uint32_t container) {
     return muxer;
 }
 
-static int push_stream(struct muxer *muxer, AVRational timebase, const uint8_t *config,
+static int push_stream(struct muxer *muxer, struct lane lane, const uint8_t *config,
                        size_t config_size, const uint8_t *name, size_t name_size,
                        AVStream **pushed) {
     unsigned index = muxer->format->nb_streams;
-    AVRational *timebases = av_realloc_array(muxer->timebases, index + 1, sizeof *timebases);
-    if (!timebases) return AVERROR(ENOMEM);
-    timebases[index] = timebase;
-    muxer->timebases = timebases;
+    struct lane *lanes = av_realloc_array(muxer->lanes, index + 1, sizeof *lanes);
+    if (!lanes) return AVERROR(ENOMEM);
+    lanes[index] = lane;
+    muxer->lanes = lanes;
 
     AVStream *stream = avformat_new_stream(muxer->format, NULL);
     if (!stream) return AVERROR(ENOMEM);
-    stream->time_base = timebase;
+    stream->time_base = lane.timebase;
     if (config_size > 0) {
         if (config_size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return AVERROR(EINVAL);
         stream->codecpar->extradata = av_mallocz(config_size + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -178,9 +229,11 @@ int32_t bloodstream_ffmpeg_muxer_push_video(struct muxer *muxer, const struct vi
     static const enum AVCodecID codecs[] = {AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_AV1};
     begin_call();
     if (track->codec >= FF_ARRAY_ELEMS(codecs)) return AVERROR(EINVAL);
+    if (track->rate_num > INT32_MAX || track->rate_den > INT32_MAX) return AVERROR(EINVAL);
     AVRational rate = {(int)track->rate_num, (int)track->rate_den};
+    struct lane lane = {av_inv_q(rate), track->offset};
     AVStream *stream;
-    int code = push_stream(muxer, av_inv_q(rate), config, config_size, name, name_size, &stream);
+    int code = push_stream(muxer, lane, config, config_size, name, name_size, &stream);
     if (code < 0) return code;
     stream->avg_frame_rate = rate;
     AVCodecParameters *parameters = stream->codecpar;
@@ -219,9 +272,10 @@ int32_t bloodstream_ffmpeg_muxer_push_audio(struct muxer *muxer, const struct au
                                             const uint8_t *name, size_t name_size) {
     begin_call();
     if (track->codec >= FF_ARRAY_ELEMS(AUDIO_CODECS)) return AVERROR(EINVAL);
-    AVRational timebase = {1, (int)track->rate};
+    if (track->packet_length > INT32_MAX || track->priming > INT32_MAX) return AVERROR(EINVAL);
+    struct lane lane = {{1, (int)track->rate}, track->offset};
     AVStream *stream;
-    int code = push_stream(muxer, timebase, config, config_size, name, name_size, &stream);
+    int code = push_stream(muxer, lane, config, config_size, name, name_size, &stream);
     if (code < 0) return code;
     AVCodecParameters *parameters = stream->codecpar;
     parameters->codec_type = AVMEDIA_TYPE_AUDIO;
@@ -235,43 +289,50 @@ int32_t bloodstream_ffmpeg_muxer_push_audio(struct muxer *muxer, const struct au
     return 0;
 }
 
-/* Creates the file, refusing one that exists, and writes its header. Leaves no file on failure. */
-int32_t bloodstream_ffmpeg_muxer_start(struct muxer *muxer, const uint8_t *path, size_t path_size,
-                                       uint32_t has_video) {
-    begin_call();
-    if (memchr(path, '\0', path_size)) return AVERROR(EINVAL);
-    /* The prefix keeps a path such as `tcp:x` a path. */
-    char *url = av_asprintf("file:%.*s", (int)path_size, (const char *)path);
-    if (!url) return AVERROR(ENOMEM);
-    const char *name = url + strlen("file:");
-    AVDictionary *options = NULL;
-    int code;
-    int file = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-    if (file < 0) {
-        code = AVERROR(errno);
-        goto done;
+/* Writes the header of a file just created. */
+static int start_file(struct muxer *muxer, uint32_t has_video) {
+    enum { BUFFER_SIZE = 256 * 1024 };
+    uint8_t *buffer = av_malloc(BUFFER_SIZE);
+    if (!buffer) return AVERROR(ENOMEM);
+    muxer->format->pb = avio_alloc_context(buffer, BUFFER_SIZE, 1, muxer, NULL, write_file, seek_file);
+    if (!muxer->format->pb) {
+        av_free(buffer);
+        return AVERROR(ENOMEM);
     }
-    close(file);
+    AVDictionary *options = NULL;
+    int code = 0;
     if (strcmp(muxer->format->oformat->name, "matroska")) {
         /* `delay_moov` waits for the first packets, whose times the priming edit list needs. */
         code = av_dict_set(&options, "movflags", "frag_keyframe+delay_moov+default_base_moof", 0);
         /* Microseconds. Without video there are no keyframes to cut at. */
         if (code >= 0 && !has_video) code = av_dict_set(&options, "frag_duration", "2000000", 0);
-        if (code < 0) goto remove;
     }
-    code = avio_open2(&muxer->format->pb, url, AVIO_FLAG_WRITE, NULL, NULL);
-    if (code < 0) goto remove;
-    code = avformat_write_header(muxer->format, &options);
-    if (code >= 0) {
-        code = 0;
-        goto done;
-    }
-    avio_closep(&muxer->format->pb);
-remove:
-    unlink(name);
-done:
+    if (code >= 0) code = avformat_write_header(muxer->format, &options);
     av_dict_free(&options);
-    av_free(url);
+    return code < 0 ? code : 0;
+}
+
+/* Creates the file, refusing one that exists, and writes its header. Leaves no file on failure. */
+int32_t bloodstream_ffmpeg_muxer_start(struct muxer *muxer, const uint8_t *path, size_t path_size,
+                                       uint32_t has_video) {
+    begin_call();
+    if (path_size == 0) return AVERROR(ENOENT);
+    if (muxer->file >= 0 || memchr(path, '\0', path_size)) return AVERROR(EINVAL);
+    char *name = av_strndup((const char *)path, path_size);
+    if (!name) return AVERROR(ENOMEM);
+    int code;
+    /* FFmpeg writes through this descriptor. Its own opening by name would replace a file. */
+    muxer->file = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (muxer->file < 0) {
+        code = AVERROR(errno);
+    } else {
+        code = start_file(muxer, has_video);
+        if (code < 0) {
+            close_file(muxer);
+            unlink(name);
+        }
+    }
+    av_free(name);
     return code;
 }
 
@@ -283,13 +344,17 @@ int32_t bloodstream_ffmpeg_muxer_write(struct muxer *muxer, uint32_t track,
     AVPacket *packet = muxer->packet;
     int code = av_new_packet(packet, (int)size);
     if (code < 0) return code;
-    memcpy(packet->data, bytes, size);
+    if (size > 0) memcpy(packet->data, bytes, size);
     packet->stream_index = (int)track;
     packet->pts = info->pts;
     packet->dts = info->dts;
     packet->duration = info->duration;
     if (info->keyframe) packet->flags |= AV_PKT_FLAG_KEY;
-    av_packet_rescale_ts(packet, muxer->timebases[track], muxer->format->streams[track]->time_base);
+    AVRational unit = muxer->format->streams[track]->time_base;
+    av_packet_rescale_ts(packet, muxer->lanes[track].timebase, unit);
+    int64_t offset = av_rescale_q(muxer->lanes[track].offset, (AVRational){1, 1000000000}, unit);
+    packet->pts -= offset;
+    packet->dts -= offset;
     return av_interleaved_write_frame(muxer->format, packet);
 }
 
@@ -297,7 +362,7 @@ int32_t bloodstream_ffmpeg_muxer_write(struct muxer *muxer, uint32_t track,
 int32_t bloodstream_ffmpeg_muxer_finish(struct muxer *muxer) {
     begin_call();
     int code = av_write_trailer(muxer->format);
-    int closed = avio_closep(&muxer->format->pb);
+    int closed = close_file(muxer);
     return code < 0 ? code : closed;
 }
 
@@ -383,6 +448,7 @@ int32_t bloodstream_ffmpeg_encoder_open(struct encoder *encoder, uint32_t codec,
 }
 
 int32_t bloodstream_ffmpeg_encoder_config(struct encoder *encoder, uint8_t *out, size_t size) {
+    begin_call();
     if (size != (size_t)encoder->context->extradata_size) return AVERROR(EINVAL);
     if (size > 0) memcpy(out, encoder->context->extradata, size);
     return 0;
@@ -439,6 +505,7 @@ int32_t bloodstream_ffmpeg_encoder_receive(struct encoder *encoder, struct packe
 }
 
 int32_t bloodstream_ffmpeg_encoder_read(struct encoder *encoder, uint8_t *out, size_t size) {
+    begin_call();
     AVPacket *packet = encoder->packet;
     if (size != (size_t)packet->size) return AVERROR(EINVAL);
     memcpy(out, packet->data, size);

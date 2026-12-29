@@ -28,6 +28,8 @@ priv struct RawVideoTrack {
     priv full_range: u32
     priv rate_num: u32
     priv rate_den: u32
+    priv padding: u32 = 0
+    priv offset: i64
 }
 
 @derive(Copy)
@@ -39,6 +41,7 @@ priv struct RawAudioTrack {
     priv packet_length: u32
     priv priming: u32
     priv layout: u32
+    priv offset: i64
 }
 
 @derive(Copy)
@@ -112,14 +115,16 @@ pub enum Error {
 }
 
 priv const ALREADY_EXISTS: i32 = -std.os.EEXIST
+priv const OUT_OF_MEMORY: i32 = -std.os.ENOMEM
 
 /// Fails with FFmpeg's explanation when `code` is negative. Call it right after the call it checks.
 priv fn check(code: i32) needs { Sys } fails { Error } {
     if code >= 0 { return }
-    if code == ALREADY_EXISTS { fail .AlreadyExists }
+    if code == ALREADY_EXISTS { fail Error.AlreadyExists }
+    if code == OUT_OF_MEMORY { fail Error.OutOfMemory }
     let text: Vec<u8> = Vec.filled(640, 0)
     let length = Sys.error_text(code, mut text)
-    fail .Native { code, message: std.text.from_utf8_lossy(text[..length]) }
+    fail Error.Native { code, message: std.text.from_utf8_lossy(text[..length]) }
 }
 
 priv fn layout_tag(layout: bloodstream.audio.Layout) -> u32 {
@@ -128,7 +133,7 @@ priv fn layout_tag(layout: bloodstream.audio.Layout) -> u32 {
         .Stereo => 1
         .Surround51 => 2
         .Surround71 => 3
-        .Discrete(_) => 4
+        .Discrete => 4
     }
 }
 

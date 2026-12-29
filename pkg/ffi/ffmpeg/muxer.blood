@@ -33,7 +33,7 @@ pub struct TrackId {
 /// What the muxer remembers of a track between packets.
 @derive(Copy)
 priv struct Lane {
-    /// The file's zero, in the stream's unit.
+    /// The last whole unit of the stream's time at or before the file's zero.
     priv origin: i64
     priv last_dts: Option<i64>
 }
@@ -58,14 +58,17 @@ pub fn Muxer.create(
     if tracks.is_empty() { fail Error.NoTracks }
     let lanes: Vec<Lane> = []
     let has_video: u32 = 0
+    let offsets: Vec<i64> = []
     for track in tracks {
         if !container.supports(track.stream) { fail Error.UnsupportedCodec }
-        if track.stream is .Video(_) { has_video = 1 }
-        lanes.push(Lane { origin: origin_in(track.stream, origin)?, last_dts: .None })
+        if track.stream is .Video { has_video = 1 }
+        let (whole, offset) = split_origin(track.stream, origin)?
+        lanes.push(Lane { origin: whole, last_dts: .None })
+        offsets.push(offset)
     }
     let .Some(handle) = Sys.muxer_new(container_tag(container)) else { fail Error.OutOfMemory }
     errdefer Sys.muxer_free(handle)
-    for track in tracks { push_track(handle, track)? }
+    for i in 0..tracks.len() { push_track(handle, tracks[i], offsets[i])? }
     check(Sys.muxer_start(handle, path, has_video))?
     Muxer { handle, lanes }
 }
@@ -111,15 +114,25 @@ pub fn Muxer.abort(move muxer: Muxer) needs { Sys } {
     Sys.muxer_free(handle)
 }
 
-priv fn origin_in(
+/// `origin` as whole units of the stream's time, and the nanoseconds left over. A unit of video is a
+/// whole frame, so dropping the rest would shift the track against the others.
+priv fn split_origin(
     stream: bloodstream.codec.Stream,
     origin: bloodstream.clock.Pts,
-) -> i64 fails { Error } {
-    try { origin.rescale(stream.timebase()?, .Nearest)?.ticks() } catch { _ => fail Error.TimeOverflow }
+) -> (i64, i64) fails { Error } {
+    try {
+        let whole = origin.rescale(stream.timebase()?, .Down)?
+        (whole.ticks(), origin.since(whole)?.ns)
+    } catch {
+        _ => fail Error.TimeOverflow
+    }
 }
 
 priv fn since(at: i64, origin: i64) -> i64 fails { Error } {
-    at.checked_sub(origin) catch { std.Overflow => fail Error.TimeOverflow }
+    let ticks = at.checked_sub(origin) catch { std.Overflow => fail Error.TimeOverflow }
+    // FFmpeg reads this one as "no time".
+    if ticks == std.i64.MIN { fail Error.TimeOverflow }
+    ticks
 }
 
 priv fn container_tag(container: Container) -> u32 {
@@ -130,7 +143,7 @@ priv fn container_tag(container: Container) -> u32 {
     }
 }
 
-priv fn push_track(handle: MuxerHandle, track: Track) needs { Sys } fails { Error } {
+priv fn push_track(handle: MuxerHandle, track: Track, offset: i64) needs { Sys } fails { Error } {
     match track.stream {
         .Video(video) => {
             let raw = RawVideoTrack {
@@ -143,6 +156,7 @@ priv fn push_track(handle: MuxerHandle, track: Track) needs { Sys } fails { Erro
                 full_range: if video.color.range is .Full { 1 } else { 0 },
                 rate_num: video.rate.num(),
                 rate_den: video.rate.den(),
+                offset,
             }
             check(Sys.muxer_push_video(handle, raw, video.config, track.name))?
         }
@@ -154,6 +168,7 @@ priv fn push_track(handle: MuxerHandle, track: Track) needs { Sys } fails { Erro
                 packet_length: audio.packet_length,
                 priming: audio.priming,
                 layout: layout_tag(audio.layout),
+                offset,
             }
             check(Sys.muxer_push_audio(handle, raw, audio.config, track.name))?
         }
