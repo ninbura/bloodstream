@@ -1,0 +1,53 @@
+/// `bloodstream.ffi.ffmpeg`: writes MP4, MOV and Matroska files and encodes audio, with FFmpeg.
+///
+/// Trust boundary: this compiles `shim.c` and links the system's libavformat, libavcodec and
+/// libavutil (FFmpeg 6.1 or newer), which run as trusted native code; Blood does not sandbox them.
+/// `.Fs` is declared because FFmpeg writes files itself, without going through `std.sys.Fs`. The
+/// Blood side uses no `std.Unsafe`. Dependents opt in with `allow_ffi: true` and wire
+/// `provide { bloodstream.ffi.ffmpeg.Sys }` at an entry point.
+///
+/// Licensing: encoders are opened by name from a fixed list in `shim.c` that holds nothing under the
+/// GPL. The FFmpeg it links may still be a GPL build, as Homebrew's is; [[Build.linked]] tells. Only
+/// an LGPL build may ship with Bloodstream.
+Package {
+    name: "bloodstream.ffi.ffmpeg"
+    caps: [.Fs]
+    test_caps: [.Env, .Process]
+    deps: [
+        Dep { name: "bloodstream.audio" }
+        Dep { name: "bloodstream.clock" }
+        Dep { name: "bloodstream.codec" }
+        Dep { name: "bloodstream.feed" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bloodstream_ffmpeg_error_text",
+            "bloodstream_ffmpeg_build_text",
+            "bloodstream_ffmpeg_muxer_new",
+            "bloodstream_ffmpeg_muxer_push_video",
+            "bloodstream_ffmpeg_muxer_push_audio",
+            "bloodstream_ffmpeg_muxer_start",
+            "bloodstream_ffmpeg_muxer_write",
+            "bloodstream_ffmpeg_muxer_finish",
+            "bloodstream_ffmpeg_muxer_free",
+            "bloodstream_ffmpeg_encoder_new",
+            "bloodstream_ffmpeg_encoder_open",
+            "bloodstream_ffmpeg_encoder_config",
+            "bloodstream_ffmpeg_encoder_send",
+            "bloodstream_ffmpeg_encoder_receive",
+            "bloodstream_ffmpeg_encoder_read",
+            "bloodstream_ffmpeg_encoder_free",
+        ]
+        macos: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include"]
+            libs: ["avformat", "avcodec", "avutil"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["avformat", "avcodec", "avutil"]
+        }
+    }
+}

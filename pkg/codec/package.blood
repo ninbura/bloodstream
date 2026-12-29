@@ -1,0 +1,10 @@
+/// `bloodstream.codec`: encoded video and audio, as encoders produce it and muxers take it.
+Package {
+    name: "bloodstream.codec"
+    caps: []
+    deps: [
+        Dep { name: "bloodstream.audio" }
+        Dep { name: "bloodstream.clock" }
+        Dep { name: "bloodstream.feed" }
+    ]
+}

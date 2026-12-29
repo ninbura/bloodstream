@@ -1,0 +1,191 @@
+/// Writing encoded streams to one file.
+namespace bloodstream.ffi.ffmpeg
+
+@derive(Copy, Eq, Show)
+pub enum Container {
+    Mp4
+    /// QuickTime.
+    Mov
+    /// `.mkv`.
+    Matroska
+}
+
+pub fn Container.supports(container: Container, stream: bloodstream.codec.Stream) -> bool {
+    match (container, stream) {
+        (.Mov, .Audio(audio)) => audio.codec is .Aac
+        (.Mov, .Video(video)) => !(video.codec is .Av1)
+        (.Mp4 | .Matroska, _) => true
+    }
+}
+
+pub struct Track {
+    /// Shown by players and editors. May be empty.
+    pub name: str
+    pub stream: bloodstream.codec.Stream
+}
+
+/// Names one of a muxer's tracks. Another muxer may mistake it for its own.
+@derive(Copy, Eq, Show)
+pub struct TrackId {
+    priv raw: u32
+}
+
+/// What the muxer remembers of a track between packets.
+@derive(Copy)
+priv struct Lane {
+    /// The file's zero, in the stream's unit.
+    priv origin: i64
+    priv last_dts: Option<i64>
+}
+
+/// One file being written, on whatever thread calls it. Writes wait for the disk.
+///
+/// The file plays even if it is never finished. What is lost is the end: in MP4 and MOV everything
+/// since the last keyframe, or two seconds without video, and in Matroska five seconds at most.
+pub linear struct Muxer {
+    priv handle: MuxerHandle
+    priv lanes: Vec<Lane>
+}
+
+/// Creates the file at `path`, which must not exist. `origin` is the time that becomes the file's
+/// zero, on the clock the packets are stamped with. Start each video track with a keyframe.
+pub fn Muxer.create(
+    path: str,
+    container: Container,
+    tracks: [Track],
+    origin: bloodstream.clock.Pts,
+) -> Muxer needs { Sys } fails { Error } {
+    if tracks.is_empty() { fail Error.NoTracks }
+    let lanes: Vec<Lane> = []
+    let has_video: u32 = 0
+    for track in tracks {
+        if !container.supports(track.stream) { fail Error.UnsupportedCodec }
+        if track.stream is .Video(_) { has_video = 1 }
+        lanes.push(Lane { origin: origin_in(track.stream, origin)?, last_dts: .None })
+    }
+    let .Some(handle) = Sys.muxer_new(container_tag(container)) else { fail Error.OutOfMemory }
+    errdefer Sys.muxer_free(handle)
+    for track in tracks { push_track(handle, track)? }
+    check(Sys.muxer_start(handle, path, has_video))?
+    Muxer { handle, lanes }
+}
+
+/// The tracks, in the order they were given to [[Muxer.create]].
+pub fn Muxer.tracks(muxer: Muxer) -> Vec<TrackId> {
+    [TrackId { raw: i.to_u32() } for i in 0..muxer.lanes.len()]
+}
+
+/// Queues a packet, and writes out every packet that is no longer waiting for an earlier one from
+/// another track. A silent track holds the others back for up to ten seconds. After a `Native`
+/// failure the file is broken: abort it.
+pub fn Muxer.write(
+    mut muxer: Muxer,
+    track: TrackId,
+    packet: bloodstream.codec.Packet,
+) needs { Sys } fails { Error } {
+    let at = track.raw.to_u64()
+    if at >= muxer.lanes.len() { fail Error.UnknownTrack }
+    let lane = muxer.lanes[at]
+    if packet.dts > packet.pts { fail Error.OutOfOrder }
+    if lane.last_dts is .Some(last) && packet.dts <= last { fail Error.OutOfOrder }
+    let info = RawPacketInfo {
+        pts: since(packet.pts, lane.origin)?,
+        dts: since(packet.dts, lane.origin)?,
+        duration: packet.duration,
+        keyframe: if packet.keyframe { 1 } else { 0 },
+    }
+    check(Sys.muxer_write(muxer.handle, track.raw, info, packet.bytes))?
+    muxer.lanes[at].last_dts = .Some(packet.dts)
+}
+
+/// Writes everything still queued and closes the file. The muxer is gone even on failure.
+pub fn Muxer.finish(move muxer: Muxer) needs { Sys } fails { Error } {
+    let Muxer { handle, lanes: _ } = move muxer
+    defer Sys.muxer_free(handle)
+    check(Sys.muxer_finish(handle))?
+}
+
+/// Closes the file as it is, as a crash would leave it.
+pub fn Muxer.abort(move muxer: Muxer) needs { Sys } {
+    let Muxer { handle, lanes: _ } = move muxer
+    Sys.muxer_free(handle)
+}
+
+priv fn origin_in(
+    stream: bloodstream.codec.Stream,
+    origin: bloodstream.clock.Pts,
+) -> i64 fails { Error } {
+    try { origin.rescale(stream.timebase()?, .Nearest)?.ticks() } catch { _ => fail Error.TimeOverflow }
+}
+
+priv fn since(at: i64, origin: i64) -> i64 fails { Error } {
+    at.checked_sub(origin) catch { std.Overflow => fail Error.TimeOverflow }
+}
+
+priv fn container_tag(container: Container) -> u32 {
+    match container {
+        .Mp4 => 0
+        .Mov => 1
+        .Matroska => 2
+    }
+}
+
+priv fn push_track(handle: MuxerHandle, track: Track) needs { Sys } fails { Error } {
+    match track.stream {
+        .Video(video) => {
+            let raw = RawVideoTrack {
+                codec: match video.codec { .H264 => 0, .Hevc => 1, .Av1 => 2 },
+                width: video.resolution.width(),
+                height: video.resolution.height(),
+                primaries: primaries_code(video.color.primaries),
+                transfer: transfer_code(video.color.transfer),
+                matrix: matrix_code(video.color.matrix),
+                full_range: if video.color.range is .Full { 1 } else { 0 },
+                rate_num: video.rate.num(),
+                rate_den: video.rate.den(),
+            }
+            check(Sys.muxer_push_video(handle, raw, video.config, track.name))?
+        }
+        .Audio(audio) => {
+            let raw = RawAudioTrack {
+                codec: audio_codec_tag(audio.codec),
+                rate: audio.rate,
+                channels: audio.layout.channels(),
+                packet_length: audio.packet_length,
+                priming: audio.priming,
+                layout: layout_tag(audio.layout),
+            }
+            check(Sys.muxer_push_audio(handle, raw, audio.config, track.name))?
+        }
+    }
+}
+
+/// ITU-T H.273 `ColourPrimaries`.
+priv fn primaries_code(primaries: bloodstream.feed.Primaries) -> u32 {
+    match primaries {
+        .Bt709 => 1
+        .Bt601 => 6
+        .Bt2020 => 9
+        .DisplayP3 => 12
+    }
+}
+
+/// ITU-T H.273 `TransferCharacteristics`.
+priv fn transfer_code(transfer: bloodstream.feed.Transfer) -> u32 {
+    match transfer {
+        .Bt709 => 1
+        .Srgb => 13
+        .Pq => 16
+        .Hlg => 18
+    }
+}
+
+/// ITU-T H.273 `MatrixCoefficients`.
+priv fn matrix_code(matrix: bloodstream.feed.Matrix) -> u32 {
+    match matrix {
+        .Identity => 0
+        .Bt709 => 1
+        .Bt601 => 6
+        .Bt2020 => 9
+    }
+}

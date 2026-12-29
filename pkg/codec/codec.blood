@@ -1,0 +1,62 @@
+/// Encoded media between an encoder and whatever stores or sends it.
+namespace bloodstream.codec
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec { H264, Hevc, Av1 }
+
+@derive(Copy, Eq, Show)
+pub enum AudioCodec { Aac, Opus, Flac }
+
+/// Constant-rate video. Packet times count frames.
+@derive(Eq, Show)
+pub struct VideoStream {
+    pub codec: VideoCodec
+    pub resolution: bloodstream.feed.Resolution
+    pub color: bloodstream.feed.ColorSpace
+    pub rate: bloodstream.clock.FrameRate
+    /// What a decoder needs before the first packet: an `avcC`, `hvcC` or `av1C` record when packets
+    /// hold length-prefixed units, or Annex B parameter sets when packets are Annex B.
+    pub config: Vec<u8>
+}
+
+/// Packet times count samples per channel.
+@derive(Eq, Show)
+pub struct AudioStream {
+    pub codec: AudioCodec
+    pub layout: bloodstream.audio.Layout
+    pub rate: bloodstream.audio.SampleRate
+    /// Samples per channel in every packet but the last.
+    pub packet_length: u32
+    /// Samples per channel the encoder added in front, which players skip. The first packet's time
+    /// is this much earlier than the first real sample's.
+    pub priming: u32
+    /// The codec's own header, such as `OpusHead`.
+    pub config: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum Stream {
+    Video(VideoStream)
+    Audio(AudioStream)
+}
+
+/// The unit the stream's packet times count.
+pub fn Stream.timebase(stream: Stream) -> bloodstream.clock.Timebase fails { bloodstream.clock.Error } {
+    match stream {
+        .Video(video) => video.rate.timebase()
+        .Audio(audio) => bloodstream.clock.Timebase.new(1, audio.rate)?
+    }
+}
+
+/// One encoded frame, or one run of audio samples. Times count units of [[Stream.timebase]].
+@derive(Eq, Show)
+pub struct Packet {
+    pub bytes: Vec<u8>
+    /// When it is shown or heard.
+    pub pts: i64
+    /// When it is decoded: never later than `pts`, and rising from packet to packet.
+    pub dts: i64
+    pub duration: u32
+    /// Decoding can start here.
+    pub keyframe: bool
+}

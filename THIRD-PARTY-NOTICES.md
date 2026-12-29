@@ -36,10 +36,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-*(No native C/C++/Objective-C FFI libraries are linked yet.)*
+### FFmpeg
+
+- **Project:** [FFmpeg](https://ffmpeg.org) (`libavformat`, `libavcodec` and `libavutil`)
+- **License:** LGPL 2.1 or later; GPL when it is configured with `--enable-gpl`
+- **Used by:** `pkg/ffi/ffmpeg`, which links the copy installed on the system
+
+Bloodstream does not bundle FFmpeg, and no released program links it yet. `pkg/ffi/ffmpeg` only opens encoders that are free of GPL code: FFmpeg's own AAC and FLAC encoders, and [libopus](https://opus-codec.org) (BSD-3-Clause). Official builds will ship an LGPL build of FFmpeg, never a GPL one such as Homebrew's.
 
 ## Planned dependencies
 
-Bloodstream's own source code is dual-licensed under `MIT OR Apache-2.0`. As host and media packages are introduced in later phases, official builds are planned to link only license-compatible dependencies—such as LGPL-only builds of FFmpeg (not GPL-enabled builds), CEF (BSD-3-Clause), and VST 3 SDK 3.8 or later (MIT)—and to dynamically load user-installed proprietary runtimes (such as the NDI® runtime) rather than redistributing them. Each dependency's exact notice and license text will be added above when linked or bundled.
+Bloodstream's own source code is dual-licensed under `MIT OR Apache-2.0`. As host and media packages are introduced in later phases, official builds are planned to link only license-compatible dependencies—such as CEF (BSD-3-Clause), and VST 3 SDK 3.8 or later (MIT)—and to dynamically load user-installed proprietary runtimes (such as the NDI® runtime) rather than redistributing them. Each dependency's exact notice and license text will be added above when linked or bundled.
 
 *NDI® is a registered trademark of Vizrt NDI AB.*

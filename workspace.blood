@@ -1,5 +1,5 @@
 /// Pure core packages live in `pkg/`, programs in `apps/`.
 Workspace {
-    members: ["pkg/*", "apps/*"]
+    members: ["pkg/*", "pkg/ffi/*", "apps/*"]
     toolchain: "0.0.25"
 }

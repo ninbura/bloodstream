@@ -1,0 +1,36 @@
+name: Install Blood
+description: Download the pinned Blood toolchain, verify it and put it on PATH.
+
+inputs:
+  platform:
+    description: Name of the release archive's platform, such as linux-arm64.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        # Keep in step with `toolchain` in workspace.blood, along with the checksums below.
+        VERSION: 0.0.25
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        case "$PLATFORM" in
+          macos-arm64) sha256=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+          linux-x86_64) sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+          linux-arm64) sha256=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+          *) echo "no checksum for $PLATFORM" >&2; exit 1 ;;
+        esac
+        archive="$RUNNER_TEMP/blood.tar.gz"
+        curl -fsSL --retry 3 --retry-delay 2 -o "$archive" \
+          "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$PLATFORM.tar.gz"
+        if command -v sha256sum > /dev/null 2>&1; then
+          echo "$sha256  $archive" | sha256sum -c -
+        else
+          echo "$sha256  $archive" | shasum -a 256 -c -
+        fi
+        rm -rf "$RUNNER_TEMP/blood"
+        mkdir -p "$RUNNER_TEMP/blood"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+        rm -f "$archive"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
